@@ -1,0 +1,322 @@
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt
+from langgraph.checkpoint.memory import InMemorySaver
+from app.agents.architect import parse_architecture
+from app.services.project_writer import save_generated_code
+from app.graph.state import DevPilotState
+
+from app.agents.requirement_analyst import analyze_requirements
+from app.agents.architect import design_architecture
+
+from app.agents.architecture_reviewer import (
+    review_architecture,
+    correct_architecture
+)
+
+from app.agents.frontend_developer import generate_frontend
+from app.agents.backend_developer import generate_backend_project
+from app.agents.reviewer import review_code
+
+
+MAX_ARCHITECTURE_REVIEWS = 3
+
+
+def initialize_workflow(state: DevPilotState) -> dict:
+
+    prompt = state.get("user_prompt", "").strip()
+
+    if not prompt:
+        raise ValueError("The user prompt cannot be empty.")
+
+    return {
+        "approval_status": "pending",
+        "approval_feedback": "",
+        "generation_status": "started",
+        "errors": [],
+        "architecture_attempts": 0,
+        "architecture_review_status": "pending",
+        "architecture_issues": [],
+        "architecture_corrections": []
+    }
+
+
+async def requirement_analyst_node(state: DevPilotState) -> dict:
+
+    requirements = await analyze_requirements(
+        state["user_prompt"]
+    )
+
+    return {"requirements": requirements}
+
+
+async def architect_node(state: DevPilotState) -> dict:
+
+    architecture = await design_architecture(
+        requirements=state["requirements"],
+        frontend_framework=state["frontend_framework"],
+        backend_framework=state["backend_framework"]
+    )
+
+    return {"architecture": architecture}
+
+
+async def architecture_reviewer_node(state: DevPilotState) -> dict:
+
+    review = await review_architecture(
+        requirements=state["requirements"],
+        architecture=state["architecture"],
+        frontend_framework=state["frontend_framework"],
+        backend_framework=state["backend_framework"]
+    )
+
+    return {
+        "architecture_review": review["review_summary"],
+        "architecture_issues": review["issues"],
+        "architecture_corrections": review["corrections"],
+        "architecture_review_status": review["status"],
+        "architecture_attempts": state.get("architecture_attempts", 0) + 1
+    }
+
+
+
+def architecture_review_router(state: DevPilotState) -> str:
+
+    # If the user modified the architecture,
+    # always return to human approval after reviewing it.
+    if state.get("architecture_modified", False):
+        return "human_approval"
+
+    # Initial architecture passed validation.
+    if state["architecture_review_status"] == "PASS":
+        return "human_approval"
+
+    # Initial architecture failed: try automatic correction.
+    if state.get("architecture_attempts", 0) < MAX_ARCHITECTURE_REVIEWS:
+        return "architecture_correction"
+
+    # Maximum automatic correction attempts reached.
+    return "human_approval"
+
+
+
+async def architecture_correction_node(state: DevPilotState) -> dict:
+
+    review = {
+        "issues": state.get("architecture_issues", []),
+        "corrections": state.get("architecture_corrections", [])
+    }
+
+    corrected_architecture = await correct_architecture(
+        requirements=state["requirements"],
+        architecture=state["architecture"],
+        review=review,
+        frontend_framework=state["frontend_framework"],
+        backend_framework=state["backend_framework"]
+    )
+
+    return {
+        "architecture": corrected_architecture,
+        "generation_status": "architecture_corrected"
+    }
+
+
+
+def human_approval_node(state: DevPilotState) -> dict:
+    decision = interrupt({
+        "type": "architecture_approval",
+        "message": "Review, modify, approve or reject the architecture.",
+        "architecture": state["architecture"],
+        "review_status": state["architecture_review_status"],
+        "review_summary": state.get("architecture_review", ""),
+        "issues": state.get("architecture_issues", []),
+        "corrections": state.get("architecture_corrections", []),
+        "attempts": state.get("architecture_attempts", 0)
+    })
+
+    approved = decision.get("approved", False)
+    feedback = decision.get("feedback", "")
+    modified_architecture = decision.get("architecture")
+    if (
+        approved
+        and state["architecture_review_status"] != "PASS"
+        and modified_architecture is None
+    ):
+        raise ValueError(
+            "The architecture must pass review before approval."
+        )
+    if modified_architecture is not None:
+        if not isinstance(modified_architecture, dict):
+            raise ValueError("Modified architecture must be a JSON object.")
+
+        import json
+
+        validated_architecture = parse_architecture(
+            json.dumps(modified_architecture)
+        )
+
+        if validated_architecture["frontend"]["framework"] != state["frontend_framework"]:
+            raise ValueError("Frontend framework cannot be changed.")
+
+        if validated_architecture["backend"]["framework"] != state["backend_framework"]:
+            raise ValueError("Backend framework cannot be changed.")
+
+        return {
+            "architecture": validated_architecture,
+            "architecture_modified": True,
+            "approval_status": "pending_review" if approved else "rejected",
+            "approval_feedback": feedback
+        }
+
+    return {
+        "architecture_modified": False,
+        "approval_status": "approved" if approved else "rejected",
+        "approval_feedback": feedback
+    }
+
+def approval_router(state: DevPilotState) -> str:
+    if state.get("approval_status") == "rejected":
+        return END
+
+    if state.get("architecture_modified", False):
+        return "architecture_reviewer"
+
+    if state.get("approval_status") == "approved":
+        return "frontend_developer"
+
+    return END
+
+
+async def frontend_developer_node(state: DevPilotState) -> dict:
+
+    files = await generate_frontend(
+        requirements=state["requirements"],
+        architecture=state["architecture"],
+        frontend_framework=state["frontend_framework"]
+    )
+
+    return {"frontend_files": files}
+
+def files_to_review_text(files: dict[str, str] | str) -> str:
+    """Convert generated files into a single text for code review."""
+
+    if isinstance(files, str):
+        return files
+
+    return "\n\n".join(
+        f"FILE: {file_path}\n{content}"
+        for file_path, content in files.items()
+    )
+
+async def frontend_reviewer_node(state: DevPilotState) -> dict:
+    code = files_to_review_text(state["frontend_files"])
+
+    review = await review_code(
+        code=code,
+        requirements=state["requirements"],
+        architecture=state["architecture"],
+        application_part="frontend"
+    )
+
+    return {"frontend_review": review}
+
+
+async def backend_developer_node(state: DevPilotState) -> dict:
+    files = await generate_backend_project(
+        requirements=state["requirements"],
+        architecture=state["architecture"],
+        backend_framework=state["backend_framework"]
+    )
+
+    return {"backend_files": files}
+
+
+
+async def backend_reviewer_node(state: DevPilotState) -> dict:
+    code = files_to_review_text(state["backend_files"])
+
+    review = await review_code(
+        code=code,
+        requirements=state["requirements"],
+        architecture=state["architecture"],
+        application_part="backend"
+    )
+
+    return {
+        "backend_review": review,
+        "generation_status": "completed"
+    }
+
+
+def project_writer_node(state: DevPilotState) -> dict:
+    files = save_generated_code(
+        project_id=state["project_id"],
+        frontend_code=state["frontend_files"],
+        backend_code=state["backend_files"]
+    )
+
+    return {
+        "generated_files": files,
+        "generation_status": "completed"
+    }
+
+
+def build_workflow(checkpointer=None):
+
+    builder = StateGraph(DevPilotState)
+
+    builder.add_node("initialize", initialize_workflow)
+    builder.add_node("requirement_analyst", requirement_analyst_node)
+    builder.add_node("architect", architect_node)
+
+    builder.add_node("architecture_reviewer", architecture_reviewer_node)
+    builder.add_node("architecture_correction", architecture_correction_node)
+
+    builder.add_node("human_approval", human_approval_node)
+
+    builder.add_node("frontend_developer", frontend_developer_node)
+    builder.add_node("frontend_reviewer", frontend_reviewer_node)
+
+    builder.add_node("backend_developer", backend_developer_node)
+    builder.add_node("backend_reviewer", backend_reviewer_node)
+
+    builder.add_node("project_writer", project_writer_node)
+
+    builder.add_edge(START, "initialize")
+    builder.add_edge("initialize", "requirement_analyst")
+    builder.add_edge("requirement_analyst", "architect")
+    builder.add_edge("architect", "architecture_reviewer")
+    builder.add_conditional_edges(
+        "architecture_reviewer",
+        architecture_review_router,
+        {
+            "architecture_correction": "architecture_correction",
+            "human_approval": "human_approval"
+        }
+    )
+    builder.add_conditional_edges(
+        "human_approval",
+        approval_router,
+        {
+            "architecture_reviewer": "architecture_reviewer",
+            "frontend_developer": "frontend_developer",
+            END: END
+        }
+    )
+
+    builder.add_edge("architecture_correction", "architecture_reviewer")
+
+
+    builder.add_edge("frontend_developer", "frontend_reviewer")
+    builder.add_edge("frontend_reviewer", "backend_developer")
+    builder.add_edge("backend_developer", "backend_reviewer")
+    builder.add_edge("backend_reviewer", "project_writer")
+    builder.add_edge("project_writer", END)
+
+    if checkpointer is None:
+        checkpointer = InMemorySaver()
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+devpilot_graph = build_workflow()

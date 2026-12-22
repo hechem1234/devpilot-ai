@@ -5,9 +5,11 @@ from app.core.config import settings
 from app.api.chat import router as chat_router
 from app.api.workflow import router as workflow_router
 from contextlib import asynccontextmanager
+from app.database.init_db import create_tables
 from app.graph.runtime import workflow_runtime
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    create_tables()
     await workflow_runtime.start()
 
     try:

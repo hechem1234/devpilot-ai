@@ -24,3 +24,13 @@ htmlcov/
 .DS_Store
 Thumbs.db
 !.env.example
+
+# Databases
+*.db
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+
+# Archives
+*.zip

@@ -5,6 +5,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
 import app.graph.workflow as workflow
+import app.services.project_writer as project_writer
 
 
 def fake_architecture(frontend, backend):
@@ -78,6 +79,45 @@ async def test_workflow_survives_saver_restart(
             "requirements.txt": "fastapi\nuvicorn",
             "app/main.py": "from fastapi import FastAPI\napp = FastAPI()"
         }
+
+    async def fake_correct_architecture(
+        requirements,
+        architecture,
+        review,
+        frontend_framework,
+        backend_framework
+    ):
+        return architecture
+
+    async def fake_review_code(
+        code,
+        requirements,
+        architecture,
+        application_part
+    ):
+        return (
+            "STATUS: PASS\n\n"
+            "ISSUES:\n"
+            "- None\n\n"
+            "SUGGESTIONS:\n"
+            "- None"
+        )
+
+    def fake_save(project_id, frontend_code, backend_code):
+        project_dir = tmp_path / "generated_projects" / f"project_{project_id}"
+        return {
+            "project_directory": str(project_dir),
+            "frontend_files": [str(project_dir / "frontend" / "src" / "App.jsx")],
+            "backend_files": [str(project_dir / "backend" / "app" / "main.py")],
+            "frontend_file": str(project_dir / "frontend" / "src" / "App.jsx"),
+            "backend_file": str(project_dir / "backend" / "app" / "main.py"),
+        }
+
+    monkeypatch.setattr(
+        project_writer,
+        "GENERATED_PROJECTS_DIR",
+        tmp_path / "generated_projects"
+    )
     monkeypatch.setattr(
         workflow,
         "analyze_requirements",
@@ -96,6 +136,11 @@ async def test_workflow_survives_saver_restart(
     )
     monkeypatch.setattr(
         workflow,
+        "correct_architecture",
+        fake_correct_architecture
+    )
+    monkeypatch.setattr(
+        workflow,
         "generate_frontend",
         fake_frontend
     )
@@ -104,6 +149,16 @@ async def test_workflow_survives_saver_restart(
         workflow,
         "generate_backend_project",
         fake_backend
+    )
+    monkeypatch.setattr(
+        workflow,
+        "review_code",
+        fake_review_code
+    )
+    monkeypatch.setattr(
+        workflow,
+        "save_generated_code",
+        fake_save
     )
 
     database_path = str(

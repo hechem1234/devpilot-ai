@@ -20,10 +20,14 @@ env/
 *.db
 *.sqlite
 *.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
 
 # Generated files
 backend/generated_projects/
 backend/devpilot_checkpoints.sqlite
+*.zip
 
 # IDE
 .vscode/

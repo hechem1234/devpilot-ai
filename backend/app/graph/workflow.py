@@ -16,7 +16,7 @@ from app.agents.architecture_reviewer import (
 
 from app.agents.frontend_developer import generate_frontend
 from app.agents.backend_developer import generate_backend_project
-from app.agents.reviewer import review_code
+from app.agents.reviewer import parse_code_review, review_code
 
 
 MAX_ARCHITECTURE_REVIEWS = 3
@@ -208,6 +208,41 @@ def files_to_review_text(files: dict[str, str] | str) -> str:
         for file_path, content in files.items()
     )
 
+def _evaluate_code_review(
+    state: DevPilotState,
+    review: str,
+    review_field: str,
+    part_label: str,
+) -> dict:
+    parsed = parse_code_review(review)
+    updates: dict = {review_field: review}
+
+    if not parsed["passed"]:
+        existing_errors = list(state.get("errors", []))
+        new_errors = [
+            f"[{part_label}] {issue}"
+            for issue in parsed["issues"]
+        ] or [f"[{part_label}] Code review failed ({parsed['status']})."]
+        updates["generation_status"] = "review_failed"
+        updates["errors"] = existing_errors + new_errors
+
+    return updates
+
+
+def _route_after_code_review(
+    state: DevPilotState,
+    review_field: str,
+    next_node: str,
+) -> str:
+    if state.get("generation_status") == "review_failed":
+        return END
+
+    if not parse_code_review(state.get(review_field, ""))["passed"]:
+        return END
+
+    return next_node
+
+
 async def frontend_reviewer_node(state: DevPilotState) -> dict:
     code = files_to_review_text(state["frontend_files"])
 
@@ -218,7 +253,20 @@ async def frontend_reviewer_node(state: DevPilotState) -> dict:
         application_part="frontend"
     )
 
-    return {"frontend_review": review}
+    return _evaluate_code_review(
+        state=state,
+        review=review,
+        review_field="frontend_review",
+        part_label="frontend",
+    )
+
+
+def frontend_review_router(state: DevPilotState) -> str:
+    return _route_after_code_review(
+        state=state,
+        review_field="frontend_review",
+        next_node="backend_developer",
+    )
 
 
 async def backend_developer_node(state: DevPilotState) -> dict:
@@ -242,10 +290,20 @@ async def backend_reviewer_node(state: DevPilotState) -> dict:
         application_part="backend"
     )
 
-    return {
-        "backend_review": review,
-        "generation_status": "completed"
-    }
+    return _evaluate_code_review(
+        state=state,
+        review=review,
+        review_field="backend_review",
+        part_label="backend",
+    )
+
+
+def backend_review_router(state: DevPilotState) -> str:
+    return _route_after_code_review(
+        state=state,
+        review_field="backend_review",
+        next_node="project_writer",
+    )
 
 
 def project_writer_node(state: DevPilotState) -> dict:
@@ -308,9 +366,23 @@ def build_workflow(checkpointer=None):
 
 
     builder.add_edge("frontend_developer", "frontend_reviewer")
-    builder.add_edge("frontend_reviewer", "backend_developer")
+    builder.add_conditional_edges(
+        "frontend_reviewer",
+        frontend_review_router,
+        {
+            "backend_developer": "backend_developer",
+            END: END
+        }
+    )
     builder.add_edge("backend_developer", "backend_reviewer")
-    builder.add_edge("backend_reviewer", "project_writer")
+    builder.add_conditional_edges(
+        "backend_reviewer",
+        backend_review_router,
+        {
+            "project_writer": "project_writer",
+            END: END
+        }
+    )
     builder.add_edge("project_writer", END)
 
     if checkpointer is None:

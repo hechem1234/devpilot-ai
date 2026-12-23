@@ -2,6 +2,10 @@
 import pytest
 
 import app.graph.workflow as workflow
+from app.agents.frontend_developer import (
+    FrontendGenerationError,
+    FrontendGenerationTruncatedError,
+)
 from app.agents.reviewer import parse_code_review
 
 
@@ -797,4 +801,66 @@ async def test_workflow_blocks_on_unreadable_review_output(
     assert result["generation_status"] == "review_failed"
     assert result.get("generated_files") is None
     assert result["errors"]
+    assert not (tmp_path / "generated_projects").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: FrontendGenerationTruncatedError(
+            "Frontend generation output was truncated (done_reason='length')."
+        ),
+        lambda: FrontendGenerationError(
+            "Frontend generation did not return valid JSON."
+        ),
+        lambda: ValueError("Invalid frontend file path: ../escape.js"),
+    ],
+)
+async def test_workflow_sets_generation_failed_when_frontend_fails(
+    monkeypatch,
+    tmp_path,
+    exc_factory,
+):
+    mock_agents(monkeypatch)
+
+    backend_called = False
+    review_called = False
+    writer_called = False
+
+    async def failing_frontend(requirements, architecture, frontend_framework):
+        raise exc_factory()
+
+    async def tracking_backend(requirements, architecture, backend_framework):
+        nonlocal backend_called
+        backend_called = True
+        return {}
+
+    async def tracking_review(code, requirements, architecture, application_part):
+        nonlocal review_called
+        review_called = True
+        return "STATUS: PASS\nISSUES:\n- None\nSUGGESTIONS:\n- None"
+
+    def tracking_save(project_id, frontend_code, backend_code):
+        nonlocal writer_called
+        writer_called = True
+        return {}
+
+    monkeypatch.setattr(workflow, "generate_frontend", failing_frontend)
+    monkeypatch.setattr(workflow, "generate_backend_project", tracking_backend)
+    monkeypatch.setattr(workflow, "review_code", tracking_review)
+    monkeypatch.setattr(workflow, "save_generated_code", tracking_save)
+
+    result = await _run_approved_workflow(
+        project_id=105,
+        thread_id=f"frontend-gen-fail-{abs(hash(str(exc_factory())))}",
+    )
+
+    assert backend_called is False
+    assert review_called is False
+    assert writer_called is False
+    assert result["generation_status"] == "generation_failed"
+    assert result.get("generated_files") is None
+    assert len(result["errors"]) == 1
+    assert result["errors"][0].startswith("[frontend]")
     assert not (tmp_path / "generated_projects").exists()

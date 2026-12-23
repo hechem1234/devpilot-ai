@@ -29,6 +29,7 @@ def block_real_ollama(monkeypatch):
         raise RuntimeError("Appel Ollama réel interdit dans les tests")
 
     monkeypatch.setattr(OllamaClient, "generate", _blocked_generate)
+    monkeypatch.setattr(OllamaClient, "generate_with_metadata", _blocked_generate)
 
 
 @pytest.fixture(autouse=True)

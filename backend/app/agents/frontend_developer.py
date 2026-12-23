@@ -5,6 +5,14 @@ from pathlib import PurePosixPath
 from app.llm.ollama_client import ollama_client
 
 
+class FrontendGenerationError(RuntimeError):
+    """Raised when frontend generation fails."""
+
+
+class FrontendGenerationTruncatedError(FrontendGenerationError):
+    """Raised when Ollama truncates the frontend generation output."""
+
+
 def parse_frontend_files(response: str) -> dict[str, str]:
     """Parse and validate the generated frontend files."""
 
@@ -108,9 +116,20 @@ Do not use Markdown fences.
 Do not add explanations outside the JSON.
 """
 
-    response = await ollama_client.generate(
+    response = await ollama_client.generate_with_metadata(
         prompt,
         format="json"
     )
 
-    return parse_frontend_files(response)
+    if response.is_truncated:
+        raise FrontendGenerationTruncatedError(
+            "Frontend generation output was truncated "
+            f"(done_reason={response.done_reason!r}, "
+            f"done={response.done!r}, "
+            f"eval_count={response.eval_count!r})."
+        )
+
+    try:
+        return parse_frontend_files(response.content)
+    except ValueError as exc:
+        raise FrontendGenerationError(str(exc)) from exc

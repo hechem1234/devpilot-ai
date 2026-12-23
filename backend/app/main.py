@@ -1,14 +1,30 @@
 
+import logging
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from app.api.projects import router as projects_router
 from app.core.config import settings
 from app.api.chat import router as chat_router
 from app.api.workflow import router as workflow_router
-from contextlib import asynccontextmanager
 from app.database.init_db import create_tables
 from app.graph.runtime import workflow_runtime
+
+
+def configure_logging() -> None:
+    """Configure root INFO logging without overriding existing logger config."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+
+configure_logging()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging()
     create_tables()
     await workflow_runtime.start()
 

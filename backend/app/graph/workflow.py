@@ -1,4 +1,7 @@
 
+import json
+import logging
+
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
 from langgraph.checkpoint.memory import InMemorySaver
@@ -14,12 +17,21 @@ from app.agents.architecture_reviewer import (
     correct_architecture
 )
 
-from app.agents.frontend_developer import generate_frontend
+from app.agents.frontend_developer import (
+    FrontendGenerationError,
+    generate_frontend,
+)
 from app.agents.backend_developer import generate_backend_project
 from app.agents.reviewer import parse_code_review, review_code
 
+logger = logging.getLogger(__name__)
 
 MAX_ARCHITECTURE_REVIEWS = 3
+HUMAN_APPROVAL_NODE = "human_approval"
+
+
+class InvalidApprovalError(ValueError):
+    """Raised when an architecture approval decision violates workflow rules."""
 
 
 def initialize_workflow(state: DevPilotState) -> dict:
@@ -122,6 +134,43 @@ async def architecture_correction_node(state: DevPilotState) -> dict:
 
 
 
+def validate_approval_decision(
+    state: dict,
+    approved: bool,
+    modified_architecture: dict | None,
+) -> dict | None:
+    """Validate an approval decision against workflow state."""
+    if (
+        approved
+        and state.get("architecture_review_status") != "PASS"
+        and modified_architecture is None
+    ):
+        raise InvalidApprovalError(
+            "The architecture must pass review before approval."
+        )
+
+    if modified_architecture is None:
+        return None
+
+    if not isinstance(modified_architecture, dict):
+        raise InvalidApprovalError("Modified architecture must be a JSON object.")
+
+    try:
+        validated_architecture = parse_architecture(
+            json.dumps(modified_architecture)
+        )
+    except ValueError as exc:
+        raise InvalidApprovalError(str(exc)) from exc
+
+    if validated_architecture["frontend"]["framework"] != state.get("frontend_framework"):
+        raise InvalidApprovalError("Frontend framework cannot be changed.")
+
+    if validated_architecture["backend"]["framework"] != state.get("backend_framework"):
+        raise InvalidApprovalError("Backend framework cannot be changed.")
+
+    return validated_architecture
+
+
 def human_approval_node(state: DevPilotState) -> dict:
     decision = interrupt({
         "type": "architecture_approval",
@@ -137,30 +186,12 @@ def human_approval_node(state: DevPilotState) -> dict:
     approved = decision.get("approved", False)
     feedback = decision.get("feedback", "")
     modified_architecture = decision.get("architecture")
-    if (
-        approved
-        and state["architecture_review_status"] != "PASS"
-        and modified_architecture is None
-    ):
-        raise ValueError(
-            "The architecture must pass review before approval."
-        )
-    if modified_architecture is not None:
-        if not isinstance(modified_architecture, dict):
-            raise ValueError("Modified architecture must be a JSON object.")
-
-        import json
-
-        validated_architecture = parse_architecture(
-            json.dumps(modified_architecture)
-        )
-
-        if validated_architecture["frontend"]["framework"] != state["frontend_framework"]:
-            raise ValueError("Frontend framework cannot be changed.")
-
-        if validated_architecture["backend"]["framework"] != state["backend_framework"]:
-            raise ValueError("Backend framework cannot be changed.")
-
+    validated_architecture = validate_approval_decision(
+        state=state,
+        approved=approved,
+        modified_architecture=modified_architecture,
+    )
+    if validated_architecture is not None:
         return {
             "architecture": validated_architecture,
             "architecture_modified": True,
@@ -188,14 +219,29 @@ def approval_router(state: DevPilotState) -> str:
 
 
 async def frontend_developer_node(state: DevPilotState) -> dict:
+    try:
+        files = await generate_frontend(
+            requirements=state["requirements"],
+            architecture=state["architecture"],
+            frontend_framework=state["frontend_framework"]
+        )
+        return {"frontend_files": files}
+    except (FrontendGenerationError, ValueError) as exc:
+        logger.exception(
+            "Frontend generation failed for project_id=%s",
+            state.get("project_id"),
+        )
+        existing_errors = list(state.get("errors", []))
+        return {
+            "generation_status": "generation_failed",
+            "errors": existing_errors + [f"[frontend] {exc}"],
+        }
 
-    files = await generate_frontend(
-        requirements=state["requirements"],
-        architecture=state["architecture"],
-        frontend_framework=state["frontend_framework"]
-    )
 
-    return {"frontend_files": files}
+def frontend_generation_router(state: DevPilotState) -> str:
+    if state.get("generation_status") == "generation_failed":
+        return END
+    return "frontend_reviewer"
 
 def files_to_review_text(files: dict[str, str] | str) -> str:
     """Convert generated files into a single text for code review."""
@@ -330,7 +376,7 @@ def build_workflow(checkpointer=None):
     builder.add_node("architecture_reviewer", architecture_reviewer_node)
     builder.add_node("architecture_correction", architecture_correction_node)
 
-    builder.add_node("human_approval", human_approval_node)
+    builder.add_node(HUMAN_APPROVAL_NODE, human_approval_node)
 
     builder.add_node("frontend_developer", frontend_developer_node)
     builder.add_node("frontend_reviewer", frontend_reviewer_node)
@@ -349,11 +395,11 @@ def build_workflow(checkpointer=None):
         architecture_review_router,
         {
             "architecture_correction": "architecture_correction",
-            "human_approval": "human_approval"
+            "human_approval": HUMAN_APPROVAL_NODE
         }
     )
     builder.add_conditional_edges(
-        "human_approval",
+        HUMAN_APPROVAL_NODE,
         approval_router,
         {
             "architecture_reviewer": "architecture_reviewer",
@@ -365,7 +411,14 @@ def build_workflow(checkpointer=None):
     builder.add_edge("architecture_correction", "architecture_reviewer")
 
 
-    builder.add_edge("frontend_developer", "frontend_reviewer")
+    builder.add_conditional_edges(
+        "frontend_developer",
+        frontend_generation_router,
+        {
+            "frontend_reviewer": "frontend_reviewer",
+            END: END
+        }
+    )
     builder.add_conditional_edges(
         "frontend_reviewer",
         frontend_review_router,

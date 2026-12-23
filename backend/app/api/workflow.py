@@ -1,5 +1,9 @@
 
+import logging
+
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from langgraph.types import Command
 
@@ -7,6 +11,13 @@ from app.database.session import get_db
 from app.database.models import Project
 from app.schemas.workflow import GenerationRequest, ApprovalRequest
 from app.graph.runtime import workflow_runtime
+from app.graph.workflow import (
+    HUMAN_APPROVAL_NODE,
+    InvalidApprovalError,
+    validate_approval_decision,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/projects",
@@ -119,6 +130,42 @@ async def generate_project(
         )
 
 
+def _no_pending_approval_detail(snapshot) -> str:
+    if snapshot is None or not getattr(snapshot, "values", None):
+        return (
+            "No pending approval for this project: generation has not been "
+            "started yet. Run /generate first."
+        )
+
+    values = snapshot.values
+    approval_status = values.get("approval_status")
+    generation_status = values.get("generation_status")
+
+    if approval_status == "rejected":
+        return (
+            "No pending approval for this project: the architecture was "
+            "rejected. Re-run /generate to start a new workflow."
+        )
+
+    if generation_status == "completed":
+        return (
+            "No pending approval for this project: generation is already "
+            "completed. Re-run /generate to start a new workflow."
+        )
+
+    if generation_status in ("generation_failed", "review_failed"):
+        return (
+            "No pending approval for this project: the previous workflow "
+            f"ended with status '{generation_status}'. "
+            "Re-run /generate to start a new workflow."
+        )
+
+    return (
+        "This project does not have a pending approval. "
+        "Re-run /generate to start a new workflow."
+    )
+
+
 @router.post("/{project_id}/approval")
 async def approve_architecture(
     project_id: int,
@@ -137,6 +184,39 @@ async def approve_architecture(
         )
 
     try:
+        snapshot = await graph.aget_state(config)
+    except Exception as error:
+        logger.exception(
+            "Failed to read workflow state for project_id=%s",
+            project_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to check workflow state: {error}",
+        ) from error
+
+    next_nodes = tuple(getattr(snapshot, "next", ()) or ())
+    interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
+
+    if HUMAN_APPROVAL_NODE not in next_nodes or not interrupts:
+        raise HTTPException(
+            status_code=409,
+            detail=_no_pending_approval_detail(snapshot),
+        )
+
+    try:
+        validate_approval_decision(
+            state=snapshot.values or {},
+            approved=request.approved,
+            modified_architecture=request.architecture,
+        )
+    except InvalidApprovalError as error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Invalid approval request: {error}",
+        ) from error
+
+    try:
         result = await graph.ainvoke(
             Command(
                 resume={
@@ -147,15 +227,39 @@ async def approve_architecture(
             ),
             config=config
         )
-
-        return build_workflow_response(project_id, result)
-
-    except Exception as error:
+    except InvalidApprovalError as error:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Unable to process approval. Check whether this "
-                "project has a pending approval. Details: "
-                f"{str(error)}"
-            )
+            detail=f"Invalid approval request: {error}",
+        ) from error
+    except httpx.HTTPError as error:
+        logger.exception(
+            "AI service HTTP error during approval workflow for project_id=%s",
+            project_id,
         )
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI service error during project generation: {error}",
+        ) from error
+    except Exception as error:
+        logger.exception(
+            "Unexpected error during approval workflow for project_id=%s",
+            project_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Project generation failed: {error}",
+        ) from error
+
+    payload = build_workflow_response(project_id, result)
+    if result.get("generation_status") == "generation_failed":
+        errors = result.get("errors") or ["Unknown generation error."]
+        return JSONResponse(
+            status_code=500,
+            content={
+                **payload,
+                "detail": f"Project generation failed: {'; '.join(errors)}",
+            },
+        )
+
+    return payload

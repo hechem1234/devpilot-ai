@@ -520,3 +520,373 @@ async def test_conftest_anti_ollama_guard_remains_active():
 
     with pytest.raises(RuntimeError, match="Appel Ollama réel interdit"):
         await ollama_client.generate_with_metadata("ping")
+
+
+def test_plan_normalizes_frontend_prefix_and_rejects_conflicts():
+    normalized = validate_frontend_file_plan(
+        [
+            "frontend/package.json",
+            "frontend/index.html",
+            "Frontend/src/App.jsx",
+            "frontend/src/main.jsx",
+        ],
+        "react",
+    )
+    assert normalized == [
+        "package.json",
+        "index.html",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+
+    with pytest.raises(ValueError, match="Duplicate frontend file path after normalization"):
+        validate_frontend_file_plan(
+            ["package.json", "index.html", "frontend/src/App.jsx", "src/App.jsx"],
+            "react",
+        )
+
+    with pytest.raises(ValueError, match="Duplicate frontend file path after normalization"):
+        validate_frontend_file_plan(
+            ["package.json", "index.html", "frontend/src/App.jsx", "src/app.jsx"],
+            "react",
+        )
+
+    with pytest.raises(ValueError):
+        validate_frontend_file_plan(
+            ["package.json", "index.html", "frontend/../escape.js"],
+            "react",
+        )
+
+
+@pytest.mark.asyncio
+async def test_generate_frontend_prompts_prevent_cra_and_frontend_prefix(monkeypatch):
+    plan = ["package.json", "vite.config.js", "index.html", "src/App.jsx", "src/main.jsx"]
+    prompts: list[tuple[str, str]] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            prompts.append(("plan", prompt))
+            return _ok_response(json.dumps({"files": plan}))
+
+        for path in plan:
+            if f"TARGET FILE PATH: {path}" in prompt:
+                prompts.append((path, prompt))
+                if path == "package.json":
+                    return _ok_response(
+                        json.dumps(
+                            {
+                                "name": "app",
+                                "scripts": {"dev": "vite", "build": "vite build"},
+                                "devDependencies": {"vite": "^5.0.0", "@vitejs/plugin-react": "^4.0.0"},
+                            }
+                        )
+                    )
+                if path == "vite.config.js":
+                    return _ok_response("export default {};")
+                if path == "index.html":
+                    return _ok_response(
+                        '<html><body><script type="module" src="/src/main.jsx"></script></body></html>'
+                    )
+                if path == "src/App.jsx":
+                    return _ok_response("export default function App() { return null; }")
+                return _ok_response("import App from './App.jsx';")
+        raise AssertionError("Unexpected prompt")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    arch = _sample_architecture("react")
+    arch["project_structure"] = ["frontend/src/components/", "backend/app/"]
+    await generate_frontend("React Vite app", arch, "react")
+
+    plan_prompt = prompts[0][1]
+    assert "Vite" in plan_prompt
+    assert "never react-scripts" in plan_prompt
+    assert "WITHOUT any 'frontend/' prefix" in plan_prompt
+
+    pkg_prompt = dict(prompts)["package.json"]
+    assert "@vitejs/plugin-react" in pkg_prompt
+    assert "Do NOT use 'react-scripts'" in pkg_prompt
+
+    html_prompt = dict(prompts)["index.html"]
+    assert "/src/main.jsx" in html_prompt
+
+
+@pytest.mark.asyncio
+async def test_targeted_repair_fixes_real_world_broken_import_and_preserves_healthy_files(
+    monkeypatch,
+):
+    plan = [
+        "package.json",
+        "vite.config.js",
+        "src/services/UserService.js",
+        "src/components/TaskList/index.jsx",
+        "src/App.jsx",
+        "src/main.jsx",
+        "index.html",
+    ]
+    calls: list[dict] = []
+    task_list_calls = 0
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        nonlocal task_list_calls
+        calls.append({"prompt": prompt, "format": format, "num_predict": num_predict})
+
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(
+                json.dumps(
+                    {
+                        "name": "tasks",
+                        "scripts": {"dev": "vite"},
+                        "devDependencies": {"vite": "^5.0.0", "@vitejs/plugin-react": "^4.0.0"},
+                    }
+                )
+            )
+        if "TARGET FILE PATH: vite.config.js" in prompt:
+            return _ok_response("export default {};")
+        if "TARGET FILE PATH: src/services/UserService.js" in prompt:
+            return _ok_response("export const fetchUsers = () => [];")
+        if "TARGET FILE PATH: src/components/TaskList/index.jsx" in prompt:
+            task_list_calls += 1
+            if task_list_calls == 1:
+                # Real bug observed with qwen2.5:3b: wrong relative path '../services/UserService'
+                return _ok_response(
+                    "import { fetchUsers } from '../services/UserService';\n"
+                    "export default function TaskList() { return fetchUsers(); }\n"
+                )
+            # Repaired output wrapped in closed Markdown fence (re-validated by standard cleaner)
+            return _ok_response(
+                "```jsx\n"
+                "import { fetchUsers } from '../../services/UserService';\n"
+                "export default function TaskList() { return fetchUsers(); }\n"
+                "```"
+            )
+        if "TARGET FILE PATH: src/App.jsx" in prompt:
+            return _ok_response("import TaskList from './components/TaskList';\nexport default TaskList;")
+        if "TARGET FILE PATH: src/main.jsx" in prompt:
+            return _ok_response("import App from './App.jsx';\nexport default App;")
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response(
+                '<html><body><script type="module" src="/src/main.jsx"></script></body></html>'
+            )
+
+        raise AssertionError("Unexpected prompt")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend(
+        requirements="Task list using UserService",
+        architecture=_sample_architecture("react"),
+        frontend_framework="react",
+    )
+
+    # 1 plan + 7 initial files + 1 targeted repair call ONLY on TaskList/index.jsx = 9 calls
+    assert len(calls) == 9
+    assert task_list_calls == 2
+    assert "../../services/UserService" in result["src/components/TaskList/index.jsx"]
+    assert "```" not in result["src/components/TaskList/index.jsx"]
+
+    # Verify the repair prompt received the exact error message and existing file list
+    repair_prompt = calls[-1]["prompt"]
+    assert "VALIDATION ERRORS TO FIX:" in repair_prompt
+    assert "../services/UserService" in repair_prompt
+    assert "src/components/TaskList/index.jsx" in repair_prompt
+    assert "EXISTING PROJECT FILES:" in repair_prompt
+    for expected_path in plan:
+        assert f"- {expected_path}" in repair_prompt
+
+
+@pytest.mark.asyncio
+async def test_targeted_repair_validates_repaired_file_fence_truncation_and_json(monkeypatch):
+    plan = ["package.json", "index.html", "src/main.jsx"]
+    pkg_calls = 0
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        nonlocal pkg_calls
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response(
+                '<html><body><script type="module" src="/src/main.jsx"></script></body></html>'
+            )
+        if "TARGET FILE PATH: src/main.jsx" in prompt:
+            return _ok_response("console.log('ready');")
+
+        pkg_calls += 1
+        if pkg_calls == 1:
+            # Triggers CRA vs Vite mismatch
+            return _ok_response(
+                json.dumps({"name": "app", "dependencies": {"react-scripts": "5.0.1"}})
+            )
+        if pkg_calls == 2:
+            # Repair attempt 1 returns unclosed fence (truncation) -> must NOT be accepted
+            return _ok_response('```json\n{"name": "app"')
+        if pkg_calls == 3:
+            # Repair attempt 2 returns invalid JSON -> must NOT be accepted
+            return _ok_response("{bad json")
+        # Repair attempt 3 succeeds with valid Vite package.json inside closed fence
+        return _ok_response(
+            '```json\n{"name": "app", "scripts": {"dev": "vite"}, "devDependencies": {"vite": "^5.0.0"}}\n```'
+        )
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend(
+        requirements="React app",
+        architecture=_sample_architecture("react"),
+        frontend_framework="react",
+    )
+
+    assert pkg_calls == 4
+    parsed_pkg = json.loads(result["package.json"])
+    assert "vite" in parsed_pkg["devDependencies"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_repair_failure_raises_with_all_issues(monkeypatch):
+    plan = ["package.json", "index.html", "src/main.jsx", "src/App.jsx"]
+    app_calls = 0
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        nonlocal app_calls
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(
+                json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}})
+            )
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response(
+                '<html><body><script type="module" src="/src/main.jsx"></script></body></html>'
+            )
+        if "TARGET FILE PATH: src/main.jsx" in prompt:
+            return _ok_response("import App from './App.jsx';")
+
+        app_calls += 1
+        # Always keeps broken relative import even after repair rounds
+        return _ok_response("import Ghost from './GhostComponent';\nexport default Ghost;")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    with pytest.raises(FrontendGenerationError) as exc_info:
+        await generate_frontend(
+            requirements="React app",
+            architecture=_sample_architecture("react"),
+            frontend_framework="react",
+        )
+
+    # 1 initial + 2 validation repair rounds = 3 calls on src/App.jsx
+    assert app_calls == 3
+    message = str(exc_info.value)
+    assert "Frontend validation failed:" in message
+    assert "./GhostComponent" in message
+    assert "src/App.jsx" in message
+
+
+@pytest.mark.asyncio
+async def test_targeted_repair_respects_global_call_budget(monkeypatch):
+    # 12 files -> 1 plan + 12 files, with retries consuming up to all 30 calls before repair
+    plan = ["package.json", "index.html", "src/main.jsx"] + [
+        f"src/components/Comp{i}.jsx" for i in range(1, 10)
+    ]
+    assert len(plan) == MAX_FRONTEND_FILES
+
+    call_count = 0
+    attempts: dict[str, int] = {}
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        nonlocal call_count
+        call_count += 1
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+
+        for path in plan:
+            if f"TARGET FILE PATH: {path}" in prompt:
+                attempts[path] = attempts.get(path, 0) + 1
+                # Burn calls on the first 9 components (2 failures + 1 success = 3 calls each => 27 calls)
+                # Total before repair: 1 plan + 27 + 3 (pkg, main, index) = 31 -> hits 30 or during repair
+                if path.startswith("src/components/Comp") and path != "src/components/Comp9.jsx":
+                    if attempts[path] <= 2:
+                        return _truncated_response("partial")
+                    return _ok_response("export default function Comp() { return null; }")
+                if path == "src/components/Comp9.jsx":
+                    # Succeeds on 1st call but has broken import requiring repair when budget is exhausted
+                    return _ok_response("import Missing from './Missing';\nexport default Missing;")
+                if path == "package.json":
+                    return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+                if path == "src/main.jsx":
+                    return _ok_response("export const ok = true;")
+                return _ok_response(
+                    '<html><body><script type="module" src="/src/main.jsx"></script></body></html>'
+                )
+        raise AssertionError("Unexpected prompt")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    with pytest.raises(FrontendCallLimitError) as exc_info:
+        await generate_frontend(
+            requirements="Large React app",
+            architecture=_sample_architecture("react"),
+            frontend_framework="react",
+        )
+
+    assert call_count == MAX_TOTAL_FRONTEND_CALLS
+    assert isinstance(exc_info.value, FrontendGenerationError)
+    assert str(MAX_TOTAL_FRONTEND_CALLS) in str(exc_info.value)
+    assert "./Missing" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_validation_warnings_are_logged_without_blocking(monkeypatch, caplog):
+    plan = ["package.json", "index.html", "src/App.jsx", "src/main.jsx"]
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "custom-tool", "scripts": {"build": "parcel"}}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response("<html><body><div id='root'></div></body></html>")
+        if "TARGET FILE PATH: src/App.jsx" in prompt:
+            return _ok_response("import helper from '@/utils/helper';\nexport default helper;")
+        return _ok_response("import App from './App.jsx';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.agents.frontend_developer"):
+        result = await generate_frontend(
+            requirements="Custom app",
+            architecture=_sample_architecture("react"),
+            frontend_framework="react",
+        )
+
+    assert set(result.keys()) == set(plan)
+    assert "Frontend validation warning" in caplog.text
+    assert "@/utils/helper" in caplog.text
+

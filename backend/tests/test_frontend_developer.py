@@ -420,7 +420,7 @@ async def test_closed_markdown_fence_is_stripped_and_unclosed_fence_triggers_tru
 
         app_attempts += 1
         if app_attempts == 1:
-            return _ok_response("```jsx\nexport default function App() {")
+            return _truncated_response("```jsx\nexport default function App() {")
         return _ok_response("```jsx\nexport default function App() { return <h1>Clean</h1>; }\n```")
 
     monkeypatch.setattr(
@@ -456,7 +456,7 @@ async def test_unclosed_fence_three_times_raises_truncated_error(monkeypatch):
             return _ok_response(json.dumps({"files": plan}))
         if "TARGET FILE PATH: package.json" in prompt:
             return _ok_response('{"name": "app"}')
-        return _ok_response("```html\n<html><body>")
+        return _truncated_response("```html\n<html><body>")
 
     monkeypatch.setattr(
         frontend_developer.ollama_client,
@@ -509,8 +509,14 @@ def test_parse_frontend_file_plan_strips_closed_fence_and_rejects_unclosed():
     fenced = '```json\n{"files": ["package.json", "index.html"]}\n```'
     assert parse_frontend_file_plan(fenced, "react") == ["package.json", "index.html"]
 
+    unclosed_valid = '```json\n{"files": ["package.json", "index.html"]}'
+    assert parse_frontend_file_plan(unclosed_valid, "react", is_truncated=False) == [
+        "package.json",
+        "index.html",
+    ]
+
     with pytest.raises(FrontendGenerationTruncatedError):
-        parse_frontend_file_plan('```json\n{"files": ["package.json"]', "react")
+        parse_frontend_file_plan('```json\n{"files": ["package.json"]', "react", is_truncated=True)
 
 
 @pytest.mark.asyncio
@@ -889,4 +895,310 @@ async def test_validation_warnings_are_logged_without_blocking(monkeypatch, capl
     assert set(result.keys()) == set(plan)
     assert "Frontend validation warning" in caplog.text
     assert "@/utils/helper" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "navbar_raw",
+    [
+        # Closed block followed by trailing explanation
+        (
+            "```jsx\n"
+            "export default function Navbar() {\n"
+            "  return <nav>Tasks</nav>;\n"
+            "}\n"
+            "```\n\n"
+            "This component renders the top navigation bar with accessible links."
+        ),
+        # Introductory prose before closed block
+        (
+            "Here is the complete Navbar component:\n\n"
+            "```jsx\n"
+            "export default function Navbar() {\n"
+            "  return <nav>Tasks</nav>;\n"
+            "}\n"
+            "```"
+        ),
+        # Multiple closed blocks: longest block wins
+        (
+            "Example usage:\n"
+            "```jsx\n"
+            "<Navbar />\n"
+            "```\n\n"
+            "Component implementation:\n"
+            "```jsx\n"
+            "export default function Navbar() {\n"
+            "  return <nav>Tasks</nav>;\n"
+            "}\n"
+            "```\n"
+            "Done."
+        ),
+    ],
+)
+async def test_closed_markdown_blocks_extract_longest_code_ignoring_prose(
+    monkeypatch,
+    navbar_raw,
+):
+    plan = ["package.json", "index.html", "src/components/Navbar.jsx", "src/App.jsx", "src/main.jsx"]
+    navbar_calls: list[int] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><body><script type="module" src="/src/main.jsx"></script></body></html>')
+        if "TARGET FILE PATH: src/components/Navbar.jsx" in prompt:
+            navbar_calls.append(num_predict)
+            return _ok_response(navbar_raw, eval_tokens=125)
+        if "TARGET FILE PATH: src/App.jsx" in prompt:
+            return _ok_response("import Navbar from './components/Navbar';\nexport default Navbar;")
+        return _ok_response("import App from './App.jsx';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend(
+        requirements="Navbar app",
+        architecture=_sample_architecture("react"),
+        frontend_framework="react",
+    )
+
+    assert navbar_calls == [2048]
+    assert result["src/components/Navbar.jsx"] == (
+        "export default function Navbar() {\n  return <nav>Tasks</nav>;\n}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_unclosed_fence_with_done_reason_stop_drops_prefix_and_is_accepted(monkeypatch):
+    plan = ["package.json", "index.html", "src/components/Navbar.jsx", "src/main.jsx"]
+    navbar_calls: list[int] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><body><script type="module" src="/src/main.jsx"></script></body></html>')
+        if "TARGET FILE PATH: src/components/Navbar.jsx" in prompt:
+            navbar_calls.append(num_predict)
+            return _ok_response(
+                "Sure! Here is Navbar.jsx:\n"
+                "```jsx\n"
+                "export default function Navbar() {\n"
+                "  return <nav>Header</nav>;\n"
+                "}",
+                eval_tokens=117,
+            )
+        return _ok_response("import Navbar from './components/Navbar';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend(
+        requirements="Navbar app",
+        architecture=_sample_architecture("react"),
+        frontend_framework="react",
+    )
+
+    assert navbar_calls == [2048]
+    assert result["src/components/Navbar.jsx"] == (
+        "export default function Navbar() {\n  return <nav>Header</nav>;\n}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_unclosed_fence_with_done_reason_length_is_truncated_and_raises_num_predict(monkeypatch):
+    plan = ["package.json", "index.html", "src/components/Navbar.jsx", "src/main.jsx"]
+    navbar_calls: list[int] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><body><script type="module" src="/src/main.jsx"></script></body></html>')
+        if "TARGET FILE PATH: src/components/Navbar.jsx" in prompt:
+            navbar_calls.append(num_predict)
+            if len(navbar_calls) == 1:
+                return _truncated_response(
+                    "```jsx\nexport default function Navbar() {\n  return <nav>"
+                )
+            return _ok_response("export default function Navbar() { return <nav>OK</nav>; }")
+        return _ok_response("import Navbar from './components/Navbar';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend(
+        requirements="Navbar app",
+        architecture=_sample_architecture("react"),
+        frontend_framework="react",
+    )
+
+    assert navbar_calls == [2048, 3072]
+    assert "return <nav>OK</nav>" in result["src/components/Navbar.jsx"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text_only_reply",
+    [
+        "Here is how you can build Navbar.jsx; it renders links for the app.",
+        "```\nLet me explain how the Navbar component should be structured.\n```",
+    ],
+)
+async def test_text_only_response_is_rejected_without_raising_num_predict(
+    monkeypatch,
+    text_only_reply,
+):
+    plan = ["package.json", "index.html", "src/components/Navbar.jsx", "src/main.jsx"]
+    navbar_calls: list[int] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><body><script type="module" src="/src/main.jsx"></script></body></html>')
+        if "TARGET FILE PATH: src/components/Navbar.jsx" in prompt:
+            navbar_calls.append(num_predict)
+            return _ok_response(text_only_reply)
+        return _ok_response("import Navbar from './components/Navbar';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    with pytest.raises(FrontendGenerationError) as exc_info:
+        await generate_frontend(
+            requirements="Navbar app",
+            architecture=_sample_architecture("react"),
+            frontend_framework="react",
+        )
+
+    assert not isinstance(exc_info.value, FrontendGenerationTruncatedError)
+    # num_predict must NOT increase on text-only / non-truncation failures
+    assert navbar_calls == [2048, 2048, 2048]
+    assert "src/components/Navbar.jsx" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_small_valid_code_files_are_not_false_positives_for_text_only_check(monkeypatch):
+    plan = [
+        "package.json",
+        "index.html",
+        "src/styles.css",
+        "src/exportsOnly.js",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+    contents = {
+        "package.json": json.dumps({"name": "mini", "devDependencies": {"vite": "^5.0.0"}}),
+        "index.html": '<html><script type="module" src="/src/main.jsx"></script></html>',
+        "src/styles.css": "body{margin:0}",
+        "src/exportsOnly.js": "export { App } from './App.jsx'",
+        "src/App.jsx": "export const App = () => <h1>Ok</h1>",
+        "src/main.jsx": "console.log('ready');",
+    }
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        for path in plan:
+            if f"TARGET FILE PATH: {path}" in prompt:
+                return _ok_response(contents[path])
+        raise AssertionError("Unexpected prompt")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend(
+        requirements="Minimal app",
+        architecture=_sample_architecture("react"),
+        frontend_framework="react",
+    )
+    assert result == contents
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_logs_record_plan_and_file_failures_and_validator_errors(
+    monkeypatch,
+    caplog,
+):
+    plan = [
+        "package.json",
+        "index.html",
+        "src/services/UserService.js",
+        "src/components/Navbar.jsx",
+        "src/main.jsx",
+    ]
+    plan_attempts = 0
+    navbar_attempts = 0
+    raw_plan_bad = "PLAN_FAIL_" + ("X" * 320)
+    raw_navbar_bad = "NAVBAR_TEXT_ONLY_" + ("Y" * 320)
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        nonlocal plan_attempts, navbar_attempts
+        if format == "json":
+            plan_attempts += 1
+            if plan_attempts == 1:
+                return _ok_response(raw_plan_bad)
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><body><script type="module" src="/src/main.jsx"></script></body></html>')
+        if "TARGET FILE PATH: src/services/UserService.js" in prompt:
+            return _ok_response("export const getUser = () => null;")
+        if "TARGET FILE PATH: src/components/Navbar.jsx" in prompt:
+            navbar_attempts += 1
+            if navbar_attempts == 1:
+                return _ok_response(raw_navbar_bad)
+            if navbar_attempts == 2:
+                return _ok_response("import { getUser } from './services/UserService';\nexport default getUser;")
+            return _ok_response("import { getUser } from '../services/UserService';\nexport default getUser;")
+        return _ok_response("import Navbar from './components/Navbar';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agents.frontend_developer"):
+        result = await generate_frontend(
+            requirements="Navbar app",
+            architecture=_sample_architecture("react"),
+            frontend_framework="react",
+        )
+
+    assert "../services/UserService" in result["src/components/Navbar.jsx"]
+    assert "Frontend plan attempt 1/3 failed" in caplog.text
+    assert raw_plan_bad[:300] in caplog.text
+    assert raw_plan_bad[:301] not in caplog.text
+    assert "Frontend generate attempt 1/3 failed for 'src/components/Navbar.jsx'" in caplog.text
+    assert raw_navbar_bad[:300] in caplog.text
+    assert raw_navbar_bad[:301] not in caplog.text
+    assert "Frontend validation repair round 1/2 [src/components/Navbar.jsx] errors:" in caplog.text
+    assert "Unresolved relative import './services/UserService'" in caplog.text
 

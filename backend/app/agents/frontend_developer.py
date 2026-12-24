@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -102,29 +103,81 @@ class _CallBudget:
     used: int = 0
 
 
-def _strip_markdown_fences(raw_content: str, *, label: str) -> str:
+_JS_CODE_MARKER_RE = re.compile(
+    r"\b(?:import|export|function|const|let|var|class)\b|=>|<|\{|\b[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\("
+)
+_INLINE_FENCE_TAG_RE = re.compile(r"^[A-Za-z0-9_+-]+\s+")
+
+
+def _strip_markdown_fences(
+    raw_content: str,
+    *,
+    label: str,
+    is_truncated: bool = False,
+) -> str:
     """
-    Remove closed Markdown fences around generated content.
-    Unclosed fences are treated as truncated output.
+    Extract code from Markdown fenced blocks (```...```).
+    - If one or more closed blocks exist, return the longest block regardless of
+      surrounding prose before or after the fence.
+    - If a fence is opened and never closed: raise FrontendGenerationTruncatedError
+      only when is_truncated is True; when is_truncated is False, drop the opening
+      fence line (and any text before it) and keep the rest.
     """
     if not raw_content or not raw_content.strip():
         raise ValueError(f"{label} returned empty output.")
 
-    cleaned = raw_content.strip()
-    if not cleaned.startswith("```"):
-        return cleaned
+    lines = raw_content.splitlines()
+    blocks: list[str] = []
+    current_lines: list[str] = []
+    in_block = False
 
-    lines = cleaned.splitlines()
-    if len(lines) < 2 or lines[-1].strip() != "```":
+    for line in lines:
+        stripped_line = line.strip()
+        if not in_block:
+            if stripped_line.startswith("```"):
+                after_open = stripped_line[3:]
+                if "```" in after_open:
+                    end_pos = after_open.rfind("```")
+                    candidate = after_open[:end_pos]
+                    candidate = _INLINE_FENCE_TAG_RE.sub("", candidate, count=1).strip()
+                    blocks.append(candidate)
+                else:
+                    in_block = True
+                    current_lines = []
+        else:
+            if stripped_line == "```":
+                blocks.append("\n".join(current_lines).strip())
+                in_block = False
+                current_lines = []
+            else:
+                current_lines.append(line)
+
+    if blocks:
+        if is_truncated and in_block:
+            raise FrontendGenerationTruncatedError(
+                f"{label} output has an unclosed Markdown code fence (truncated)."
+            )
+        best = max(blocks, key=len)
+        if not best:
+            raise ValueError(f"{label} returned empty output.")
+        return best
+
+    if in_block:
+        if is_truncated:
+            raise FrontendGenerationTruncatedError(
+                f"{label} output has an unclosed Markdown code fence (truncated)."
+            )
+        inner = "\n".join(current_lines).strip()
+        if not inner:
+            raise ValueError(f"{label} returned empty output.")
+        return inner
+
+    if is_truncated:
         raise FrontendGenerationTruncatedError(
-            f"{label} output has an unclosed Markdown code fence (truncated)."
+            f"{label} output was truncated."
         )
 
-    inner = "\n".join(lines[1:-1]).strip()
-    if not inner:
-        raise ValueError(f"{label} returned empty output.")
-
-    return inner
+    return raw_content.strip()
 
 
 def parse_frontend_files(response: str) -> dict[str, str]:
@@ -221,9 +274,15 @@ def validate_frontend_file_plan(
 def parse_frontend_file_plan(
     response: str,
     frontend_framework: str,
+    *,
+    is_truncated: bool = False,
 ) -> list[str]:
     """Parse and validate the JSON response for the frontend file plan."""
-    cleaned = _strip_markdown_fences(response, label="Frontend file plan")
+    cleaned = _strip_markdown_fences(
+        response,
+        label="Frontend file plan",
+        is_truncated=is_truncated,
+    )
 
     try:
         data = json.loads(cleaned)
@@ -363,12 +422,45 @@ def _build_generated_files_context(
     return "".join(chunks) if chunks else "No files fit within context budget."
 
 
-def _validate_and_clean_file_content(file_path: str, raw_content: str) -> str:
+def _validate_has_code_markers(file_path: str, cleaned: str) -> None:
     """
-    Strip closed Markdown fences and validate non-empty content and JSON syntax.
+    Conservatively reject text-only responses lacking any code marker for the
+    file extension. Raises ValueError (not truncation) so num_predict is not bumped.
+    """
+    ext = PurePosixPath(file_path).suffix.lower()
+
+    if ext in {".js", ".jsx", ".ts", ".tsx", ".vue"}:
+        if not _JS_CODE_MARKER_RE.search(cleaned):
+            raise ValueError(
+                f"Generated file '{file_path}' contains no code markers (text-only output)."
+            )
+    elif ext == ".html":
+        if "<" not in cleaned:
+            raise ValueError(
+                f"Generated HTML file '{file_path}' contains no '<' tag (text-only output)."
+            )
+    elif ext in {".css", ".scss"}:
+        if "{" not in cleaned and "@import" not in cleaned.lower():
+            raise ValueError(
+                f"Generated stylesheet '{file_path}' contains no '{{' block (text-only output)."
+            )
+
+
+def _validate_and_clean_file_content(
+    file_path: str,
+    raw_content: str,
+    *,
+    is_truncated: bool = False,
+) -> str:
+    """
+    Extract code from Markdown fences and validate non-empty code and JSON syntax.
     Note: structural validation does not guarantee frontend compilation.
     """
-    cleaned = _strip_markdown_fences(raw_content, label=f"Frontend file '{file_path}'")
+    cleaned = _strip_markdown_fences(
+        raw_content,
+        label=f"Frontend file '{file_path}'",
+        is_truncated=is_truncated,
+    )
 
     path = PurePosixPath(file_path)
     if path.suffix.lower() == ".json":
@@ -381,6 +473,8 @@ def _validate_and_clean_file_content(file_path: str, raw_content: str) -> str:
 
         if path.name.lower() == "package.json" and (not isinstance(parsed, dict) or not parsed):
             raise ValueError("Generated 'package.json' must be a non-empty JSON object.")
+    else:
+        _validate_has_code_markers(file_path, cleaned)
 
     return cleaned
 
@@ -505,18 +599,40 @@ async def _generate_validated_file(
 
         try:
             _check_not_truncated(response, stage_label=f"Frontend file '{file_path}'")
-            return _validate_and_clean_file_content(file_path, response.content)
+            return _validate_and_clean_file_content(
+                file_path,
+                response.content,
+                is_truncated=response.is_truncated,
+            )
         except FrontendCallLimitError:
             raise
         except FrontendGenerationTruncatedError as exc:
             last_error = exc
+            logger.info(
+                "Frontend %s attempt %d/%d failed for '%s' (%s). Raw output[:300]: %s",
+                stage_prefix,
+                attempt + 1,
+                MAX_FRONTEND_RETRIES + 1,
+                file_path,
+                exc,
+                response.content[:300],
+            )
             num_predict = TRUNCATED_RETRY_NUM_PREDICT
             retry_feedback = (
                 f"PREVIOUS ATTEMPT FAILED (attempt {attempt + 1}): {exc}\n"
-                "Provide the complete file concisely without truncation or unclosed fences."
+                "Provide the complete file concisely without truncation."
             )
         except ValueError as exc:
             last_error = exc
+            logger.info(
+                "Frontend %s attempt %d/%d failed for '%s' (%s). Raw output[:300]: %s",
+                stage_prefix,
+                attempt + 1,
+                MAX_FRONTEND_RETRIES + 1,
+                file_path,
+                exc,
+                response.content[:300],
+            )
             retry_feedback = (
                 f"PREVIOUS ATTEMPT FAILED (attempt {attempt + 1}): {exc}\n"
                 f"Fix the issue and output ONLY the complete valid content for '{file_path}'."
@@ -581,11 +697,22 @@ async def plan_frontend_files(
 
         try:
             _check_not_truncated(response, stage_label="Frontend file plan")
-            return parse_frontend_file_plan(response.content, frontend_framework)
+            return parse_frontend_file_plan(
+                response.content,
+                frontend_framework,
+                is_truncated=response.is_truncated,
+            )
         except FrontendCallLimitError:
             raise
         except FrontendGenerationTruncatedError as exc:
             last_error = exc
+            logger.info(
+                "Frontend plan attempt %d/%d failed (%s). Raw output[:300]: %s",
+                attempt + 1,
+                MAX_FRONTEND_RETRIES + 1,
+                exc,
+                response.content[:300],
+            )
             num_predict = PLAN_RETRY_NUM_PREDICT
             retry_feedback = (
                 f"PREVIOUS ATTEMPT FAILED (attempt {attempt + 1}): {exc}\n"
@@ -593,6 +720,13 @@ async def plan_frontend_files(
             )
         except ValueError as exc:
             last_error = exc
+            logger.info(
+                "Frontend plan attempt %d/%d failed (%s). Raw output[:300]: %s",
+                attempt + 1,
+                MAX_FRONTEND_RETRIES + 1,
+                exc,
+                response.content[:300],
+            )
             retry_feedback = (
                 f"PREVIOUS ATTEMPT FAILED (attempt {attempt + 1}): {exc}\n"
                 'Fix the error and return ONLY valid JSON: {"files": [...]}.'
@@ -780,6 +914,14 @@ async def generate_frontend(
             len(errors_by_file),
             ", ".join(errors_by_file),
         )
+        for faulty_path, file_errors in errors_by_file.items():
+            logger.info(
+                "Frontend validation repair round %d/%d [%s] errors: %s",
+                repair_round,
+                MAX_VALIDATION_REPAIR_ROUNDS,
+                faulty_path,
+                " | ".join(file_errors),
+            )
 
         for faulty_path, file_errors in errors_by_file.items():
             try:

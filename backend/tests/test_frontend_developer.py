@@ -11,6 +11,7 @@ from app.agents.frontend_developer import (
     FrontendGenerationError,
     FrontendGenerationTruncatedError,
     _build_generated_files_context,
+    _compute_allowed_relative_imports,
     generate_frontend,
     order_frontend_files,
     parse_frontend_file_plan,
@@ -661,9 +662,9 @@ async def test_targeted_repair_fixes_real_world_broken_import_and_preserves_heal
         if "TARGET FILE PATH: src/components/TaskList/index.jsx" in prompt:
             task_list_calls += 1
             if task_list_calls == 1:
-                # Real bug observed with qwen2.5:3b: wrong relative path '../services/UserService'
+                # Nonexistent unplanned module requires targeted LLM repair
                 return _ok_response(
-                    "import { fetchUsers } from '../services/UserService';\n"
+                    "import { fetchUsers } from '../actions/UserActions';\n"
                     "export default function TaskList() { return fetchUsers(); }\n"
                 )
             # Repaired output wrapped in closed Markdown fence (re-validated by standard cleaner)
@@ -705,7 +706,7 @@ async def test_targeted_repair_fixes_real_world_broken_import_and_preserves_heal
     # Verify the repair prompt received the exact error message and existing file list
     repair_prompt = calls[-1]["prompt"]
     assert "VALIDATION ERRORS TO FIX:" in repair_prompt
-    assert "../services/UserService" in repair_prompt
+    assert "../actions/UserActions" in repair_prompt
     assert "src/components/TaskList/index.jsx" in repair_prompt
     assert "EXISTING PROJECT FILES:" in repair_prompt
     for expected_path in plan:
@@ -1175,7 +1176,7 @@ async def test_diagnostic_logs_record_plan_and_file_failures_and_validator_error
             if navbar_attempts == 1:
                 return _ok_response(raw_navbar_bad)
             if navbar_attempts == 2:
-                return _ok_response("import { getUser } from './services/UserService';\nexport default getUser;")
+                return _ok_response("import { getUser } from './actions/UserActions';\nexport default getUser;")
             return _ok_response("import { getUser } from '../services/UserService';\nexport default getUser;")
         return _ok_response("import Navbar from './components/Navbar';")
 
@@ -1200,5 +1201,294 @@ async def test_diagnostic_logs_record_plan_and_file_failures_and_validator_error
     assert raw_navbar_bad[:300] in caplog.text
     assert raw_navbar_bad[:301] not in caplog.text
     assert "Frontend validation repair round 1/2 [src/components/Navbar.jsx] errors:" in caplog.text
-    assert "Unresolved relative import './services/UserService'" in caplog.text
+    assert "Unresolved relative import './actions/UserActions'" in caplog.text
+
+
+def test_allowed_relative_imports_list_is_compact_and_excludes_configs():
+    plan = [
+        "package.json",
+        "vite.config.js",
+        "tsconfig.json",
+        "index.html",
+        "src/index.css",
+        "src/data.json",
+        "src/services/UserService.js",
+        "src/components/TaskForm.jsx",
+        "src/components/TaskList.jsx",
+        "src/components/TaskPanel/index.jsx",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+    from_task_list = _compute_allowed_relative_imports("src/components/TaskList.jsx", plan)
+    assert "'../index.css'" in [f"'{p}'" for p in from_task_list]
+    assert "../index.css" in from_task_list
+    assert "../data.json" in from_task_list
+    assert "../services/UserService" in from_task_list
+    assert "./TaskForm" in from_task_list
+    assert "./TaskPanel" in from_task_list
+    assert "../App" in from_task_list
+    # Configs and index.html excluded; self excluded
+    joined = " ".join(from_task_list)
+    assert "package.json" not in joined
+    assert "vite.config" not in joined
+    assert "tsconfig" not in joined
+    assert "index.html" not in joined
+    assert "TaskList" not in joined
+
+    from_app = _compute_allowed_relative_imports("src/App.jsx", plan)
+    assert "./components/TaskList" in from_app
+    assert "./components/TaskPanel" in from_app
+    assert "./services/UserService" in from_app
+
+
+@pytest.mark.asyncio
+async def test_file_prompts_provide_precomputed_allowed_imports_and_state_rules(monkeypatch):
+    plan = [
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/index.css",
+        "src/services/UserService.js",
+        "src/components/TaskForm.jsx",
+        "src/components/TaskList.jsx",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+    prompts_by_file: dict[str, str] = {}
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+
+        for path in plan:
+            if f"TARGET FILE PATH: {path}" in prompt:
+                prompts_by_file[path] = prompt
+                if path == "package.json":
+                    return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+                if path == "vite.config.js":
+                    return _ok_response("export default {};")
+                if path == "index.html":
+                    return _ok_response('<html><script type="module" src="/src/main.jsx"></script></html>')
+                if path == "src/index.css":
+                    return _ok_response("body { margin: 0; }")
+                if path == "src/services/UserService.js":
+                    return _ok_response("export const getUsers = () => [];")
+                if path == "src/components/TaskForm.jsx":
+                    return _ok_response("export default function TaskForm() { return <form />; }")
+                if path == "src/components/TaskList.jsx":
+                    return _ok_response("import TaskForm from './TaskForm';\nexport default TaskForm;")
+                if path == "src/App.jsx":
+                    return _ok_response("import TaskList from './components/TaskList';\nexport default TaskList;")
+                return _ok_response("import App from './App';")
+        raise AssertionError("Unexpected prompt")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    await generate_frontend("Task app", _sample_architecture("react"), "react")
+
+    task_list_prompt = prompts_by_file["src/components/TaskList.jsx"]
+    assert "PLANNED FRONTEND FILES:" not in task_list_prompt
+    assert "ALLOWED RELATIVE IMPORTS FROM 'src/components/TaskList.jsx':" in task_list_prompt
+    assert "'./TaskForm'" in task_list_prompt
+    assert "'../services/UserService'" in task_list_prompt
+    assert "'../index.css'" in task_list_prompt
+    assert "package.json" not in task_list_prompt.split("ALLOWED RELATIVE IMPORTS")[1].split("\n\n")[0]
+    assert "index.html" not in task_list_prompt.split("ALLOWED RELATIVE IMPORTS")[1].split("\n\n")[0]
+    assert "vite.config" not in task_list_prompt.split("ALLOWED RELATIVE IMPORTS")[1].split("\n\n")[0]
+    assert "forbid any other relative import" in task_list_prompt
+    assert "useState" in task_list_prompt
+    assert "NEVER import store, actions, or reducers" in task_list_prompt
+
+    app_prompt = prompts_by_file["src/App.jsx"]
+    assert "ALLOWED RELATIVE IMPORTS FROM 'src/App.jsx':" in app_prompt
+    assert "'./components/TaskList'" in app_prompt
+
+
+@pytest.mark.asyncio
+async def test_deterministic_rewrite_fixes_real_world_wrong_depths_without_llm_repair(
+    monkeypatch,
+    caplog,
+):
+    plan = [
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/index.css",
+        "src/services/UserService.js",
+        "src/components/TaskForm.jsx",
+        "src/components/TaskList.jsx",
+        "src/components/TaskPanel/index.jsx",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+    calls: list[str] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            calls.append("plan")
+            return _ok_response(json.dumps({"files": plan}))
+
+        for path in plan:
+            if f"TARGET FILE PATH: {path}" in prompt:
+                calls.append(path)
+                if path == "package.json":
+                    return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+                if path == "vite.config.js":
+                    return _ok_response("export default {};")
+                if path == "index.html":
+                    return _ok_response('<html><script type="module" src="/src/main.jsx"></script></html>')
+                if path == "src/index.css":
+                    return _ok_response("body { margin: 0; }")
+                if path == "src/services/UserService.js":
+                    return _ok_response("export const listUsers = () => [];")
+                if path == "src/components/TaskForm.jsx":
+                    return _ok_response("export default function TaskForm() { return <form />; }")
+                if path == "src/components/TaskList.jsx":
+                    # Real bug: '../../components/TaskForm' and './index.css'
+                    return _ok_response(
+                        "import TaskForm from '../../components/TaskForm';\n"
+                        "import './index.css';\n"
+                        "export default function TaskList() { return <TaskForm />; }\n"
+                    )
+                if path == "src/components/TaskPanel/index.jsx":
+                    # Real bug: '../services/UserService' instead of '../../services/UserService'
+                    return _ok_response(
+                        "import { listUsers } from '../services/UserService';\n"
+                        "export default function TaskPanel() { return listUsers(); }\n"
+                    )
+                if path == "src/App.jsx":
+                    # Real bug: '../components/TaskList' and '../components/TaskPanel'
+                    return _ok_response(
+                        "import TaskList from '../components/TaskList';\n"
+                        "import TaskPanel from '../components/TaskPanel';\n"
+                        "export default function App() { return [<TaskList />, <TaskPanel />]; }\n"
+                    )
+                return _ok_response("import App from './App';")
+        raise AssertionError("Unexpected prompt")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    with caplog.at_level(logging.INFO):
+        result = await generate_frontend("Task app", _sample_architecture("react"), "react")
+
+    # 1 plan + 10 initial file calls = 11 calls (ZERO LLM repair calls!)
+    assert len(calls) == 1 + len(plan)
+    assert "import TaskForm from './TaskForm';" in result["src/components/TaskList.jsx"]
+    assert "import '../index.css';" in result["src/components/TaskList.jsx"]
+    assert "import { listUsers } from '../../services/UserService';" in result["src/components/TaskPanel/index.jsx"]
+    assert "import TaskList from './components/TaskList';" in result["src/App.jsx"]
+    assert "import TaskPanel from './components/TaskPanel';" in result["src/App.jsx"]
+    assert "Deterministic import rewrite:" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_repair_removes_unplanned_actions_and_reducers_using_prompt_guidance(monkeypatch):
+    plan = [
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/services/UserService.js",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+    app_calls: list[str] = []
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: vite.config.js" in prompt:
+            return _ok_response("export default {};")
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><script type="module" src="/src/main.jsx"></script></html>')
+        if "TARGET FILE PATH: src/services/UserService.js" in prompt:
+            return _ok_response("export const fetchUsers = () => [];")
+        if "TARGET FILE PATH: src/App.jsx" in prompt:
+            app_calls.append(prompt)
+            if len(app_calls) == 1:
+                return _ok_response(
+                    "import { loadUsers } from './actions/UserActions';\n"
+                    "import userReducer from './reducers/UserReducer';\n"
+                    "export default function App() { return [loadUsers, userReducer]; }\n"
+                )
+            return _ok_response(
+                "import { useState } from 'react';\n"
+                "import { fetchUsers } from './services/UserService';\n"
+                "export default function App() { const [u] = useState(fetchUsers()); return u; }\n"
+            )
+        return _ok_response("import App from './App';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend("Users app", _sample_architecture("react"), "react")
+
+    assert len(app_calls) == 2
+    repair_prompt = app_calls[1]
+    assert "./actions/UserActions" in repair_prompt
+    assert "./reducers/UserReducer" in repair_prompt
+    assert "ALLOWED RELATIVE IMPORTS FROM 'src/App.jsx': './services/UserService'" in repair_prompt
+    assert "REMOVE that import and write the needed state/logic directly inside this file" in repair_prompt
+    assert "useState" in repair_prompt
+    assert "./services/UserService" in result["src/App.jsx"]
+    assert "UserActions" not in result["src/App.jsx"]
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_broken_import_is_not_auto_rewritten_and_uses_llm_repair(monkeypatch):
+    plan = [
+        "package.json",
+        "vite.config.js",
+        "index.html",
+        "src/components/Item.jsx",
+        "src/pages/Item.jsx",
+        "src/App.jsx",
+        "src/main.jsx",
+    ]
+    app_calls = 0
+
+    async def fake_generate_with_metadata(prompt, format=None, num_predict=2048):
+        nonlocal app_calls
+        if format == "json":
+            return _ok_response(json.dumps({"files": plan}))
+        if "TARGET FILE PATH: package.json" in prompt:
+            return _ok_response(json.dumps({"name": "app", "devDependencies": {"vite": "^5.0.0"}}))
+        if "TARGET FILE PATH: vite.config.js" in prompt:
+            return _ok_response("export default {};")
+        if "TARGET FILE PATH: index.html" in prompt:
+            return _ok_response('<html><script type="module" src="/src/main.jsx"></script></html>')
+        if "TARGET FILE PATH: src/components/Item.jsx" in prompt:
+            return _ok_response("export default function Item() { return <li />; }")
+        if "TARGET FILE PATH: src/pages/Item.jsx" in prompt:
+            return _ok_response("export default function ItemPage() { return <main />; }")
+        if "TARGET FILE PATH: src/App.jsx" in prompt:
+            app_calls += 1
+            if app_calls == 1:
+                return _ok_response("import Item from '../../Item';\nexport default Item;")
+            return _ok_response("import Item from './pages/Item';\nexport default Item;")
+        return _ok_response("import App from './App';")
+
+    monkeypatch.setattr(
+        frontend_developer.ollama_client,
+        "generate_with_metadata",
+        fake_generate_with_metadata,
+    )
+
+    result = await generate_frontend("Items app", _sample_architecture("react"), "react")
+
+    # Ambiguous 'Item' cannot be deterministically rewritten -> triggers 1 LLM repair round
+    assert app_calls == 2
+    assert "import Item from './pages/Item';" in result["src/App.jsx"]
 

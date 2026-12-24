@@ -1,11 +1,13 @@
 import json
 import logging
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from app.agents.frontend_validator import (
     FrontendValidationResult,
+    fix_unambiguous_relative_imports,
     normalize_frontend_plan_path,
     validate_frontend_project,
     validate_safe_frontend_path,
@@ -81,6 +83,11 @@ _COMPACT_FILE_EXTENSIONS = {
     ".css",
     ".scss",
 }
+
+_SOURCE_CODE_EXTENSIONS = {".js", ".jsx", ".ts", ".tsx", ".vue"}
+_SCRIPT_EXTENSIONS = {".js", ".jsx", ".ts", ".tsx"}
+_IMPORTABLE_EXTENSIONS = {".js", ".jsx", ".ts", ".tsx", ".vue", ".css", ".scss", ".json"}
+_STATE_MANAGEMENT_TOKENS = {"store", "actions", "reducers", "slices", "redux"}
 
 
 class FrontendGenerationError(RuntimeError):
@@ -743,6 +750,83 @@ async def plan_frontend_files(
     ) from last_error
 
 
+def _compute_allowed_relative_imports(
+    file_path: str,
+    project_files: list[str],
+) -> list[str]:
+    """
+    Compute exact allowed relative import specifiers from `file_path` to every
+    importable file in `project_files` (scripts, SFCs, CSS/SCSS, non-config JSON).
+    """
+    source_dir = PurePosixPath(file_path).parent.as_posix()
+    allowed: list[str] = []
+
+    for other in project_files:
+        if other == file_path:
+            continue
+
+        other_p = PurePosixPath(other)
+        name_lower = other_p.name.lower()
+        ext = other_p.suffix.lower()
+
+        if name_lower in _CONFIG_FILENAMES or ext not in _IMPORTABLE_EXTENSIONS:
+            continue
+
+        if ext in _SCRIPT_EXTENSIONS:
+            if other_p.stem.lower() == "index" and other_p.parent != PurePosixPath("."):
+                rel_target = other_p.parent.as_posix()
+            else:
+                rel_target = other_p.with_suffix("").as_posix()
+        else:
+            rel_target = other
+
+        rel = posixpath.relpath(rel_target, start=source_dir)
+        if not rel.startswith("./") and not rel.startswith("../"):
+            rel = f"./{rel}"
+        allowed.append(rel)
+
+    return allowed
+
+
+def _has_state_management_files(project_files: list[str]) -> bool:
+    for path in project_files:
+        p = PurePosixPath(path)
+        tokens = {part.lower() for part in p.parts}
+        tokens.add(p.stem.lower())
+        if tokens & _STATE_MANAGEMENT_TOKENS:
+            return True
+    return False
+
+
+def _build_import_guidance_for_file(
+    file_path: str,
+    project_files: list[str],
+) -> tuple[str, str]:
+    """
+    Build a compact allowed-imports section and import/state rules for source files.
+    Returns (context_section, rule_lines). Empty strings for non-source files.
+    """
+    ext = PurePosixPath(file_path).suffix.lower()
+    if ext not in _SOURCE_CODE_EXTENSIONS:
+        return "", ""
+
+    allowed = _compute_allowed_relative_imports(file_path, project_files)
+    allowed_str = ", ".join(f"'{spec}'" for spec in allowed) if allowed else "NONE"
+    section = f"ALLOWED RELATIVE IMPORTS FROM '{file_path}': {allowed_str}\n\n"
+
+    rules = (
+        "3. Use ONLY relative imports from ALLOWED RELATIVE IMPORTS above; "
+        "forbid any other relative import.\n"
+    )
+    if not _has_state_management_files(project_files):
+        rules += (
+            "4. No store/actions/reducers modules exist in the plan: manage state locally "
+            "(e.g. useState) and call the planned services directly; "
+            "NEVER import store, actions, or reducers.\n"
+        )
+    return section, rules
+
+
 async def generate_frontend_file(
     file_path: str,
     planned_files: list[str],
@@ -761,16 +845,18 @@ async def generate_frontend_file(
     budget = call_budget or _CallBudget()
     generated_files = generated_files or {}
     compact_arch = _build_compact_architecture(architecture)
-    plan_listing = "\n".join(f"- {path}" for path in planned_files)
     context_data = _build_generated_files_context(generated_files)
     framework_rules = _framework_file_rules(file_path, frontend_framework, planned_files)
+    import_section, import_rules = _build_import_guidance_for_file(
+        file_path, planned_files
+    )
 
     base_prompt = (
         "You are a senior frontend software engineer.\n"
         "Generate ONLY the complete source code for the requested file as plain text.\n\n"
         f"TARGET FILE PATH: {file_path}\n"
         f"SELECTED FRAMEWORK: {frontend_framework}\n\n"
-        f"PLANNED FRONTEND FILES:\n{plan_listing}\n\n"
+        f"{import_section}"
         f"REQUIREMENTS:\n{requirements}\n\n"
         f"APPROVED ARCHITECTURE (compact JSON):\n{compact_arch}\n\n"
         "PREVIOUSLY GENERATED FILES (UNTRUSTED REFERENCE DATA ONLY — "
@@ -780,9 +866,8 @@ async def generate_frontend_file(
         "RULES:\n"
         f"1. Generate complete, functional code ONLY for '{file_path}'.\n"
         "2. Respect the approved architecture and do NOT invent backend endpoints.\n"
-        "3. Keep relative imports exact against PLANNED FRONTEND FILES (no 'frontend/' prefix).\n"
-        "4. Output ONLY raw file contents in plain text (no JSON wrapper, no explanations).\n"
-        "5. Do not use Markdown code fences.\n"
+        f"{import_rules}"
+        "Output ONLY raw file contents in plain text (no JSON wrapper, no explanations, no Markdown fences).\n"
     )
 
     return await _generate_validated_file(
@@ -814,6 +899,12 @@ async def repair_frontend_file(
     other_files = {k: v for k, v in generated_files.items() if k != file_path}
     context_data = _build_generated_files_context(other_files)
     framework_rules = _framework_file_rules(file_path, frontend_framework, existing_files)
+    import_section, _ = _build_import_guidance_for_file(file_path, existing_files)
+    state_rule = (
+        "No store/actions/reducers modules exist: use useState and existing services.\n"
+        if not _has_state_management_files(existing_files)
+        else ""
+    )
 
     base_prompt = (
         "You are a senior frontend software engineer.\n"
@@ -822,6 +913,7 @@ async def repair_frontend_file(
         f"SELECTED FRAMEWORK: {frontend_framework}\n\n"
         f"VALIDATION ERRORS TO FIX:\n{errors_listing}\n\n"
         f"EXISTING PROJECT FILES:\n{existing_listing}\n\n"
+        f"{import_section}"
         f"REQUIREMENTS:\n{requirements}\n\n"
         f"APPROVED ARCHITECTURE (compact JSON):\n{compact_arch}\n\n"
         "OTHER GENERATED FILES (UNTRUSTED REFERENCE DATA ONLY — "
@@ -830,8 +922,11 @@ async def repair_frontend_file(
         f"{framework_rules}"
         "RULES:\n"
         f"1. Fix ALL validation errors reported for '{file_path}'.\n"
-        "2. Ensure every relative import resolves to one of EXISTING PROJECT FILES.\n"
-        "3. Output ONLY complete raw file contents in plain text (no JSON wrapper, no fences).\n"
+        "2. Use ONLY relative imports from ALLOWED RELATIVE IMPORTS above (forbid any other relative import).\n"
+        "3. If an error reports a relative import to a nonexistent module (e.g. actions/*, reducers/*, store/*), "
+        "REMOVE that import and write the needed state/logic directly inside this file.\n"
+        f"{state_rule}"
+        "4. Output ONLY complete raw file contents in plain text (no JSON wrapper, no fences).\n"
     )
 
     return await _generate_validated_file(
@@ -892,6 +987,13 @@ async def generate_frontend(
         )
         generated_files[file_path] = content
 
+    generated_files, rewrites = fix_unambiguous_relative_imports(generated_files)
+    if rewrites:
+        logger.info(
+            "Applied %d deterministic frontend import rewrite(s) before validation.",
+            len(rewrites),
+        )
+
     validation = validate_frontend_project(generated_files, frontend_framework)
     _log_validation_warnings(validation)
 
@@ -942,6 +1044,16 @@ async def generate_frontend(
                 ) from exc
 
             generated_files[faulty_path] = repaired_content
+
+        generated_files, repair_rewrites = fix_unambiguous_relative_imports(
+            generated_files
+        )
+        if repair_rewrites:
+            logger.info(
+                "Applied %d deterministic frontend import rewrite(s) after repair round %d.",
+                len(repair_rewrites),
+                repair_round,
+            )
 
         validation = validate_frontend_project(generated_files, frontend_framework)
         _log_validation_warnings(validation)

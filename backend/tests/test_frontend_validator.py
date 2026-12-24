@@ -1,9 +1,11 @@
 import json
+import logging
 
 import pytest
 
 from app.agents.frontend_validator import (
     extract_import_specifiers,
+    fix_unambiguous_relative_imports,
     normalize_frontend_plan_path,
     validate_frontend_project,
 )
@@ -290,3 +292,111 @@ def test_validate_frontend_project_flags_frontend_prefix_as_safety_net():
         e.file_path == "frontend/src/Extra.jsx" and "frontend/" in e.message
         for e in result.errors
     )
+
+
+def test_fix_unambiguous_relative_imports_rewrites_real_world_broken_paths(caplog):
+    files = _valid_react_vite_files()
+    del files["src/components/TaskList/index.jsx"]
+    files["src/components/TaskForm.jsx"] = "export default function TaskForm() { return <form />; }"
+    files["src/components/TaskList.jsx"] = (
+        "import TaskForm from '../../components/TaskForm';\n"
+        "import { listUsers } from '../services/UserService';\n"
+        "export default function TaskList() { return <TaskForm />; }\n"
+    )
+    files["src/components/TaskPanel/index.jsx"] = (
+        "import { listUsers } from '../services/UserService';\n"
+        "export default function TaskPanel() { return listUsers(); }\n"
+    )
+    files["src/App.jsx"] = (
+        "import TaskList from '../components/TaskList';\n"
+        "import TaskPanel from '../../components/TaskPanel';\n"
+        "export default function App() { return [<TaskList />, <TaskPanel />]; }\n"
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.agents.frontend_validator"):
+        fixed, rewrites = fix_unambiguous_relative_imports(files)
+
+    assert len(rewrites) == 4
+    assert "import TaskForm from './TaskForm';" in fixed["src/components/TaskList.jsx"]
+    assert "import { listUsers } from '../services/UserService';" in fixed["src/components/TaskList.jsx"]
+    assert "import { listUsers } from '../../services/UserService';" in fixed["src/components/TaskPanel/index.jsx"]
+    assert "import TaskList from './components/TaskList';" in fixed["src/App.jsx"]
+    assert "import TaskPanel from './components/TaskPanel';" in fixed["src/App.jsx"]
+    assert "Deterministic import rewrite:" in caplog.text
+
+    # Revalidation passes cleanly with zero errors
+    revalidated = validate_frontend_project(fixed, "react")
+    assert revalidated.is_valid is True
+    assert revalidated.errors == []
+
+
+def test_fix_unambiguous_relative_imports_keeps_index_css_by_filename_not_parent():
+    files = _valid_react_vite_files()
+    files["src/components/X.jsx"] = (
+        "import './index.css';\n"
+        "export default function X() { return <div />; }\n"
+    )
+    # Even with src/components/TaskList/index.jsx present, './index.css' matches ONLY src/index.css
+    fixed, rewrites = fix_unambiguous_relative_imports(files)
+
+    assert len(rewrites) == 1
+    assert "import '../index.css';" in fixed["src/components/X.jsx"]
+    assert validate_frontend_project(fixed, "react").is_valid is True
+
+
+def test_fix_unambiguous_relative_imports_only_rewrites_specifier_not_identical_strings():
+    files = _valid_react_vite_files()
+    files["src/components/TaskForm.jsx"] = "export default function TaskForm() { return <form />; }"
+    files["src/components/TaskList.jsx"] = (
+        "import TaskForm from '../../components/TaskForm';\n"
+        "// import TaskForm from '../../components/TaskForm';\n"
+        "/* '../../components/TaskForm' */\n"
+        "const label = \"Path was '../../components/TaskForm'\";\n"
+        "const raw = '../../components/TaskForm';\n"
+        "const tpl = `template ../../components/TaskForm`;\n"
+        "export default function TaskList() { return [label, raw, tpl, <TaskForm />]; }\n"
+    )
+
+    fixed, rewrites = fix_unambiguous_relative_imports(files)
+    assert len(rewrites) == 1
+
+    rewritten = fixed["src/components/TaskList.jsx"]
+    assert "import TaskForm from './TaskForm';" in rewritten
+    assert "// import TaskForm from '../../components/TaskForm';" in rewritten
+    assert "/* '../../components/TaskForm' */" in rewritten
+    assert "const label = \"Path was '../../components/TaskForm'\";" in rewritten
+    assert "const raw = '../../components/TaskForm';" in rewritten
+    assert "const tpl = `template ../../components/TaskForm`;" in rewritten
+
+
+def test_fix_unambiguous_relative_imports_skips_ambiguous_self_and_type_mismatches():
+    files = _valid_react_vite_files()
+    # Ambiguous: both src/components/Widget.jsx and src/pages/Widget.jsx
+    files["src/components/Widget.jsx"] = "export default function Widget() { return null; }"
+    files["src/pages/Widget.jsx"] = "export default function Widget() { return null; }"
+    # Ambiguous across file vs folder/index.*
+    files["src/components/Card.jsx"] = "export default function Card() { return null; }"
+    files["src/pages/Card/index.jsx"] = "export default function Card() { return null; }"
+    # Unique styles.css (must NOT satisfy '../styles.js' or '../styles')
+    files["src/styles.css"] = "body { margin: 0; }"
+    # Unique helper.js (must NOT satisfy '../helper.css')
+    files["src/helper.js"] = "export const h = 1;"
+    # Self-import case: TaskForm.jsx imports '../TaskForm' (only file named TaskForm)
+    files["src/components/TaskForm.jsx"] = (
+        "import SelfRef from '../TaskForm';\n"
+        "export default function TaskForm() { return SelfRef; }\n"
+    )
+    files["src/App.jsx"] = (
+        "import Widget from '../Widget';\n"
+        "import Card from '../Card';\n"
+        "import BadCssAsJs from './sub/styles.js';\n"
+        "import BadExtensionlessCss from './sub/styles';\n"
+        "import './sub/helper.css';\n"
+        "export default function App() { return [Widget, Card, BadCssAsJs, BadExtensionlessCss]; }\n"
+    )
+
+    fixed, rewrites = fix_unambiguous_relative_imports(files)
+
+    assert rewrites == []
+    assert fixed == files
+    assert validate_frontend_project(fixed, "react").is_valid is False

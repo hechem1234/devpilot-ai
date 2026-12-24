@@ -1,11 +1,16 @@
 import json
+import logging
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Literal
 
+logger = logging.getLogger(__name__)
+
 _SOURCE_EXTENSIONS = {".js", ".jsx", ".ts", ".tsx", ".vue"}
 _RESOLVABLE_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".vue")
+_INDEX_FOLDER_EXTENSIONS = set(_RESOLVABLE_EXTENSIONS)
 
 _CRA_ENTRY_SCRIPTS = ("src/index.js", "src/index.tsx", "src/index.jsx")
 _VITE_ENTRY_SCRIPTS = (
@@ -166,11 +171,20 @@ def _consume_template_literal(code: str, start_idx: int) -> int:
     return n
 
 
-def strip_js_comments_and_templates(code: str) -> str:
+def _replace_span_with_spaces_preserving_newlines(
+    out: list[str],
+    segment: str,
+) -> None:
+    for ch in segment:
+        out.append("\n" if ch == "\n" else " ")
+
+
+def mask_js_comments_and_templates(code: str) -> str:
     """
-    Remove // and /* */ comments while preserving quoted strings ('...', "...").
-    Template literals (`...`) are replaced by empty backticks (``) so text inside
-    template strings (including `${...}` or example imports) never causes false positives.
+    Mask // comments, /* */ comments, and template literal contents (`...`) with spaces
+    while preserving exact string length, newlines, and quoted string literals ('...', "...").
+    Because length and offsets are preserved 1-to-1, regex matches on the masked text
+    yield exact character offsets in the original code.
     """
     out: list[str] = []
     n = len(code)
@@ -197,26 +211,30 @@ def strip_js_comments_and_templates(code: str) -> str:
             continue
 
         if ch == "`":
-            i = _consume_template_literal(code, i)
-            out.append("``")
+            end = _consume_template_literal(code, i)
+            out.append("`")
+            if end - i >= 2 and code[end - 1] == "`":
+                _replace_span_with_spaces_preserving_newlines(out, code[i + 1 : end - 1])
+                out.append("`")
+            else:
+                _replace_span_with_spaces_preserving_newlines(out, code[i + 1 : end])
+            i = end
             continue
 
         if ch == "/" and i + 1 < n:
             nxt = code[i + 1]
             if nxt == "/":
+                start = i
                 i += 2
                 while i < n and code[i] != "\n":
                     i += 1
+                _replace_span_with_spaces_preserving_newlines(out, code[start:i])
                 continue
             if nxt == "*":
                 end = code.find("*/", i + 2)
-                if end == -1:
-                    break
-                if "\n" in code[i:end]:
-                    out.append("\n")
-                else:
-                    out.append(" ")
-                i = end + 2
+                stop = n if end == -1 else end + 2
+                _replace_span_with_spaces_preserving_newlines(out, code[i:stop])
+                i = stop
                 continue
             prev = _prev_non_whitespace(code, i)
             if prev in _REGEX_PRECEDERS:
@@ -244,38 +262,64 @@ def strip_js_comments_and_templates(code: str) -> str:
     return "".join(out)
 
 
-def extract_import_specifiers(file_path: str, content: str) -> list[str]:
-    """Extract static import/export/require/import() specifiers from JS/TS/Vue code."""
+def strip_js_comments_and_templates(code: str) -> str:
+    """Backward-compatible wrapper returning comment/template-masked JS code."""
+    return mask_js_comments_and_templates(code)
+
+
+def _iter_code_import_matches(
+    file_path: str,
+    content: str,
+) -> list[tuple[str, int, int]]:
+    """
+    Find all static import/export/require/import() specifiers and their exact
+    character spans (start, end) inside the original file content.
+    """
     suffix = PurePosixPath(file_path).suffix.lower()
     if suffix not in _SOURCE_EXTENSIONS:
         return []
 
     if suffix == ".vue":
-        script_blocks = _VUE_SCRIPT_BLOCK_RE.findall(content)
-        if not script_blocks:
+        regions = [
+            (match.start(1), match.group(1))
+            for match in _VUE_SCRIPT_BLOCK_RE.finditer(content)
+        ]
+        if not regions:
             return []
-        source_text = "\n".join(script_blocks)
     else:
-        source_text = content
+        regions = [(0, content)]
 
-    cleaned = strip_js_comments_and_templates(source_text)
-    specifiers: list[str] = []
+    matches: list[tuple[str, int, int]] = []
+    seen_spans: set[tuple[int, int]] = set()
+
+    for base_offset, source_text in regions:
+        masked = mask_js_comments_and_templates(source_text)
+        for pattern in (
+            _IMPORT_FROM_RE,
+            _IMPORT_SIDE_EFFECT_RE,
+            _EXPORT_FROM_RE,
+            _REQUIRE_RE,
+            _DYNAMIC_IMPORT_RE,
+        ):
+            for match in pattern.finditer(masked):
+                spec = match.group(2).strip()
+                span = (base_offset + match.start(2), base_offset + match.end(2))
+                if spec and span not in seen_spans:
+                    seen_spans.add(span)
+                    matches.append((spec, span[0], span[1]))
+
+    return matches
+
+
+def extract_import_specifiers(file_path: str, content: str) -> list[str]:
+    """Extract static import/export/require/import() specifiers from JS/TS/Vue code."""
+    ordered: list[str] = []
     seen: set[str] = set()
-
-    for pattern in (
-        _IMPORT_FROM_RE,
-        _IMPORT_SIDE_EFFECT_RE,
-        _EXPORT_FROM_RE,
-        _REQUIRE_RE,
-        _DYNAMIC_IMPORT_RE,
-    ):
-        for match in pattern.finditer(cleaned):
-            spec = match.group(2).strip()
-            if spec and spec not in seen:
-                seen.add(spec)
-                specifiers.append(spec)
-
-    return specifiers
+    for spec, _, _ in _iter_code_import_matches(file_path, content):
+        if spec not in seen:
+            seen.add(spec)
+            ordered.append(spec)
+    return ordered
 
 
 def _is_relative_specifier(specifier: str) -> bool:
@@ -468,6 +512,211 @@ def validate_relative_imports(
                     )
 
     return errors, warnings
+
+
+def _candidate_lookup_name(candidate_path: str) -> str:
+    """
+    Determine the logical module name of a generated file:
+    - For script/SFC index files (.js/.jsx/.ts/.tsx/.vue), use parent folder name.
+    - For all other files (including index.css, index.json), use file stem.
+    """
+    path = PurePosixPath(candidate_path)
+    ext = path.suffix.lower()
+    if (
+        path.stem.lower() == "index"
+        and ext in _INDEX_FOLDER_EXTENSIONS
+        and path.parent != PurePosixPath(".")
+    ):
+        return path.parent.name
+    return path.stem
+
+
+def _requested_name_and_ext(clean_spec: str) -> tuple[str | None, str]:
+    """Extract target lookup name and explicit extension (if any) from a relative spec."""
+    sp = PurePosixPath(clean_spec)
+    if sp.name in ("", ".", ".."):
+        return None, ""
+
+    spec_ext = sp.suffix.lower()
+    spec_stem = sp.stem
+
+    if spec_stem.lower() == "index" and (
+        spec_ext == "" or spec_ext in _INDEX_FOLDER_EXTENSIONS
+    ):
+        parent_name = sp.parent.name
+        if parent_name not in ("", ".", ".."):
+            return parent_name, spec_ext
+        return None, spec_ext
+
+    return spec_stem, spec_ext
+
+
+def _is_compatible_extension(candidate_path: str, spec_ext: str) -> bool:
+    cand_ext = PurePosixPath(candidate_path).suffix.lower()
+    if not spec_ext:
+        return cand_ext in _RESOLVABLE_EXTENSIONS
+    return cand_ext == spec_ext
+
+
+def _compute_rewritten_relative_specifier(
+    source_file: str,
+    target_file: str,
+    *,
+    spec_ext: str,
+    query_suffix: str,
+) -> str:
+    source_dir = PurePosixPath(source_file).parent.as_posix()
+    target_p = PurePosixPath(target_file)
+    target_ext = target_p.suffix.lower()
+
+    if spec_ext:
+        rel_target = target_file
+    elif (
+        target_p.stem.lower() == "index"
+        and target_ext in _INDEX_FOLDER_EXTENSIONS
+        and target_p.parent != PurePosixPath(".")
+    ):
+        rel_target = target_p.parent.as_posix()
+    else:
+        rel_target = target_p.with_suffix("").as_posix()
+
+    rel = posixpath.relpath(rel_target, start=source_dir)
+    if not rel.startswith("./") and not rel.startswith("../"):
+        rel = f"./{rel}"
+
+    return f"{rel}{query_suffix}"
+
+
+def _resolves_relative_specifier(
+    source_file: str,
+    clean_spec: str,
+    file_set: set[str],
+    lower_file_map: dict[str, str],
+) -> bool:
+    source_dir = PurePosixPath(source_file).parent
+    parts = list(source_dir.parts)
+    for segment in clean_spec.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                return False
+            parts.pop()
+        else:
+            parts.append(segment)
+
+    if not parts:
+        return False
+
+    target = "/".join(parts)
+    exact_match, _ = _resolve_candidate_paths(target, file_set, lower_file_map)
+    return exact_match is not None
+
+
+def fix_unambiguous_relative_imports(
+    generated_files: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    """
+    Deterministically fix broken relative imports when exactly one generated file
+    with a compatible type matches the target name (or parent folder name for
+    script/SFC index.* files).
+
+    Does NOT rewrite when:
+    - the existing relative import already resolves,
+    - 0 or >=2 compatible files match (ambiguous),
+    - the single match is the source file itself (self-import),
+    - the file type/extension differs (e.g. .css never matches .js).
+
+    Replaces only exact import specifier spans inside code and returns
+    (updated_files, rewrite_descriptions).
+    """
+    if not generated_files:
+        return dict(generated_files), []
+
+    updated = dict(generated_files)
+    rewrites: list[str] = []
+    file_set = set(generated_files.keys())
+    lower_file_map = {path.lower(): path for path in generated_files}
+
+    candidates_by_name: dict[str, list[str]] = {}
+    for candidate_path in generated_files:
+        name_key = _candidate_lookup_name(candidate_path).lower()
+        candidates_by_name.setdefault(name_key, []).append(candidate_path)
+
+    for file_path, content in generated_files.items():
+        if PurePosixPath(file_path).suffix.lower() not in _SOURCE_EXTENSIONS:
+            continue
+
+        span_edits: list[tuple[int, int, str]] = []
+        for spec, start, end in _iter_code_import_matches(file_path, content):
+            if "?" in spec or "#" in spec:
+                split_idx = min(
+                    idx for idx in (spec.find("?"), spec.find("#")) if idx != -1
+                )
+                clean_spec = spec[:split_idx]
+                query_suffix = spec[split_idx:]
+            else:
+                clean_spec = spec
+                query_suffix = ""
+
+            if not _is_relative_specifier(clean_spec):
+                continue
+
+            if _resolves_relative_specifier(
+                file_path, clean_spec, file_set, lower_file_map
+            ):
+                continue
+
+            requested_name, spec_ext = _requested_name_and_ext(clean_spec)
+            if not requested_name:
+                continue
+
+            matching = [
+                cand
+                for cand in candidates_by_name.get(requested_name.lower(), ())
+                if _is_compatible_extension(cand, spec_ext)
+            ]
+            if len(matching) != 1:
+                continue
+
+            target_file = matching[0]
+            if target_file == file_path:
+                continue
+
+            new_spec = _compute_rewritten_relative_specifier(
+                file_path,
+                target_file,
+                spec_ext=spec_ext,
+                query_suffix=query_suffix,
+            )
+            if new_spec == spec:
+                continue
+
+            raw_literal = content[start:end]
+            leading_ws = len(raw_literal) - len(raw_literal.lstrip())
+            trailing_ws = len(raw_literal) - len(raw_literal.rstrip())
+            adj_start = start + leading_ws
+            adj_end = end - trailing_ws
+
+            span_edits.append((adj_start, adj_end, new_spec))
+            desc = (
+                f"{file_path}: rewrote '{spec}' -> '{new_spec}' "
+                f"(target '{target_file}')"
+            )
+            rewrites.append(desc)
+            logger.info("Deterministic import rewrite: %s", desc)
+
+        if span_edits:
+            new_content = content
+            for adj_start, adj_end, replacement in sorted(
+                span_edits, key=lambda item: item[0], reverse=True
+            ):
+                new_content = (
+                    new_content[:adj_start] + replacement + new_content[adj_end:]
+                )
+            updated[file_path] = new_content
+
+    return updated, rewrites
 
 
 def _extract_html_local_scripts(html_content: str) -> list[str]:
